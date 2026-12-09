@@ -41,13 +41,15 @@ env.cacheDir = 'models'
 // `vite dev`. Unguarded on purpose: `env.backends.onnx.wasm` is a read-only
 // accessor that always exists, so if that ever stops being true a TypeError at
 // startup beats a silent skip that only surfaces as a broken deploy.
-const ORT_CDN = 'https://cdn.jsdelivr.net/npm/onnxruntime-web/dist/'
 const ortWasm = env.backends.onnx.wasm
-if (!ortWasm) {
-  throw new Error('onnxruntime-web WASM env missing; cannot point it at the CDN build')
+// transformers.js bundles its own onnxruntime-web; pin the CDN to that exact build.
+const ortVersion = env.backends.onnx.versions?.web
+if (!ortWasm || !ortVersion) {
+  throw new Error('onnxruntime-web WASM env or version missing; cannot point it at the CDN build')
 }
-ortWasm.wasmPaths = ORT_CDN
-ortWasm.numThreads = navigator.hardwareConcurrency || 4
+ortWasm.wasmPaths = `https://cdn.jsdelivr.net/npm/onnxruntime-web@${ortVersion}/dist/`
+// Without cross-origin isolation (GitHub Pages sends no COOP/COEP) ORT falls back to one thread and warns twice per load.
+ortWasm.numThreads = self.crossOriginIsolated ? navigator.hardwareConcurrency || 4 : 1
 
 interface VisionOutput {
   data: Float32Array
@@ -262,7 +264,11 @@ async function embedGemma2(inputs: Record<string, unknown>): Promise<Float32Arra
   const out = await (model as unknown as Gemma2Model)(inputs)
   const emb = out.sentence_embedding
   assertVisionDim(loadedTier!, emb.dims[emb.dims.length - 1])
-  return Float32Array.from(emb.data)
+  const v = Float32Array.from(emb.data)
+  // fp16 overflow or a bad GPU dispatch shows up as NaN. One such vector would poison every projection and search
+  // it is part of, and the cache would keep it for good, so it fails like any input the model cannot embed.
+  if (v.some((x) => !Number.isFinite(x))) throw new Error('the model returned non-finite values (NaN) for this input')
+  return v
 }
 
 /**

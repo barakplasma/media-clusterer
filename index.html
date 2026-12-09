@@ -414,6 +414,13 @@
     }
 
     #cache-size { font-size: 11px; color: var(--text-dim); }
+    #people-strip { position: fixed; top: 56px; left: 0; right: 0; z-index: 20; display: flex; gap: 6px; overflow-x: auto; padding: 6px 12px; scrollbar-width: none; }
+    #people-strip[hidden] { display: none; }
+    #people-strip button { flex: none; position: relative; width: 48px; height: 48px; padding: 0; border-radius: 50%; overflow: hidden; border: 2px solid var(--border); background: var(--bg); cursor: pointer; }
+    #people-strip button[aria-pressed="true"] { border-color: #facc15; }
+    #people-strip canvas { width: 100%; height: 100%; display: block; }
+    #people-strip span { position: absolute; right: 2px; bottom: 0; font-size: 10px; color: #fff; text-shadow: 0 0 3px #000; }
+    .bundle-btn { font-size:12px;padding:6px 12px;background:var(--bg);border:1px solid var(--border);color:var(--text-main);border-radius:6px;cursor:pointer; }
     #stats { font-size: 11px; color: var(--text-dim); margin-left: auto; }
 
     /* ── File viewer dialog ────────────────────────────────────────────────── */
@@ -638,6 +645,44 @@
       margin-bottom: 8px;
     }
 
+    /* Overnight embedding: near-black and dim, it runs for hours on a screen kept awake */
+    #overnight {
+      position: fixed; inset: 0; z-index: 1000; background: #000; color: #6e7681;
+      overflow-y: auto; font-size: 13px; line-height: 1.5;
+    }
+    #overnight[hidden] { display: none; }
+    #overnight .on-inner { max-width: 760px; margin: 0 auto; padding: 32px 16px; }
+    #overnight h2 { color: #8b949e; font-size: 18px; margin: 0 0 4px; }
+    #overnight button {
+      margin: 16px 8px 0 0; padding: 6px 16px; background: #161b22; color: #8b949e;
+      border: 1px solid #30363d; border-radius: 6px; cursor: pointer;
+    }
+    #overnight button:disabled { opacity: 0.5; cursor: default; }
+    #overnight .on-dim { color: #545d68; font-size: 12px; }
+    #overnight .on-pick { display: block; margin: 8px 0; color: #8b949e; cursor: pointer; }
+    #overnight .on-pick input { margin-right: 6px; }
+    #overnight-pct { font-size: 44px; font-weight: 600; color: #8b949e; font-variant-numeric: tabular-nums; }
+    #overnight .on-bar { height: 8px; background: #161b22; border-radius: 4px; overflow: hidden; margin: 6px 0; }
+    #overnight .on-bar > div { height: 100%; width: 0; background: #2f5c8a; transition: width 0.5s; }
+    #overnight .on-bar-small { height: 4px; }
+    #overnight .on-model { margin-top: 18px; }
+    #overnight .on-model-head { color: #8b949e; }
+    #overnight-line, #overnight-stats { font-variant-numeric: tabular-nums; }
+    #overnight-stats { margin-top: 24px; }
+
+    /* Folder filter dialog */
+    #filter-modal .filter-pair { display: flex; gap: 8px; align-items: center; font-size: 12px; color: var(--text-dim); }
+    #filter-modal .filter-pair input { flex: 1; min-width: 0; }
+    #filter-modal article.pico input:not([type=checkbox]), #filter-modal article.pico select {
+      height: auto; margin: 0; padding: 6px 8px; background: var(--bg); border: 1px solid var(--border);
+      color: var(--text-main); border-radius: 6px; font-size: 13px; box-sizing: border-box;
+    }
+    #filter-modal .setting-item { margin-bottom: 14px; }
+    #filter-modal select { width: 100%; }
+    #filter-modal .filter-types { display: flex; gap: 18px; font-size: 13px; }
+    #filter-modal .filter-types label { display: flex; gap: 6px; align-items: center; cursor: pointer; }
+    #filter-count { font-size: 13px; font-weight: 600; }
+
     .setting-hint {
       font-size: 11px;
       color: var(--text-dim);
@@ -737,6 +782,7 @@
     <button id="resume-btn" hidden disabled>🔄 <span class="btn-label">Resume Session</span></button>
     <button id="open-btn" disabled title="Only compatible media files will be processed">📂 <span class="btn-label">Open Media</span></button>
     <button id="demo-btn" disabled title="Load 30 sample animal photos">🐾 <span class="btn-label">Try Demo</span></button>
+    <button id="overnight-btn" title="Embed a big folder unattended, with one or more models, without showing photos">🌙 <span class="btn-label">Overnight</span></button>
   </div>
   <div class="tb-meta" id="model-badge">
     <span id="device-badge">Local AI</span>
@@ -782,6 +828,9 @@
     <a href="npu-test.html?device=webnn-cpu">🧮 CPU</a>
   </div>
 </section>
+
+<!-- People found by the faces pass; one chip per person -->
+<nav id="people-strip" hidden aria-label="People"></nav>
 
 <!-- Floating bottom search panel -->
 <div id="bottom-panel" style="display:none">
@@ -837,6 +886,8 @@
       <a    id="modal-gps"      class="modal-link" target="_blank" rel="noopener" title="Open in OpenStreetMap" style="display:none"></a>
       <span id="modal-exif-sep" class="modal-sep" style="display:none"> · </span>
       <button id="modal-exif-btn" class="modal-link" style="display:none;background:none;border:none;padding:0;cursor:pointer;font:inherit;" title="Show EXIF details">EXIF ▸</button>
+      <span id="modal-ai-sep" class="modal-sep" hidden> · </span>
+      <button id="modal-ai-btn" class="modal-link" hidden style="background:none;border:none;padding:0;cursor:pointer;font:inherit;" title="This file says it was AI-generated: show the evidence, prompt and model"></button>
     </div>
     <div id="modal-caption"></div>
   </div>
@@ -997,10 +1048,12 @@
     <div class="setting-item" id="openai-setting">
       <label>Remote Endpoint</label>
       <input type="text" id="openai-base-url" placeholder="http://localhost:11434/v1" autocomplete="off" style="width:100%;padding:9px 10px;background:var(--bg);border:1px solid var(--border);color:var(--text-main);border-radius:6px;outline:none;font-size:13px;box-sizing:border-box;">
-      <div class="setting-hint">Any OpenAI-compatible API root. Examples: <code>http://localhost:11434/v1</code> (Ollama), <code>https://openrouter.ai/api/v1</code>. A bare host works — <code>/v1</code> is added for you.</div>
+      <div class="setting-hint">Any OpenAI-compatible API root. Examples: <code>http://localhost:11434/v1</code> (Ollama), <code>https://openrouter.ai/api/v1</code>. A bare host works — <code>/v1</code> is added for you. From the https site, a remote server must be https too (plain http only works for localhost): on a rented GPU, <code>cloudflared tunnel --url http://localhost:8000</code> gives you an https URL.</div>
 
       <label style="margin-top:10px;display:block;">API Key</label>
-      <input type="password" id="openai-key" placeholder="Leave blank for local servers" autocomplete="off" style="width:100%;padding:9px 10px;background:var(--bg);border:1px solid var(--border);color:var(--text-main);border-radius:6px;outline:none;font-size:13px;box-sizing:border-box;">
+      <form id="openai-key-form" style="margin:0">
+        <input type="password" id="openai-key" placeholder="Leave blank for local servers" autocomplete="off" style="width:100%;padding:9px 10px;background:var(--bg);border:1px solid var(--border);color:var(--text-main);border-radius:6px;outline:none;font-size:13px;box-sizing:border-box;">
+      </form>
       <label style="display:flex;align-items:center;gap:6px;margin-top:6px;font-size:12px;color:var(--text-dim);">
         <input type="checkbox" id="openai-remember"> Remember key on this device
       </label>
@@ -1080,6 +1133,14 @@
 
     <div class="setting-item">
       <label style="display:flex;align-items:center;gap:10px;cursor:pointer;user-select:none;">
+        <input type="checkbox" id="find-faces-toggle" style="width:16px;height:16px;accent-color:var(--primary);cursor:pointer;">
+        Find faces and group them into people
+      </label>
+      <div class="setting-hint">Runs on your device after a folder opens (about 10 MB of models, downloaded once). Tap a person in the strip at the top to highlight their photos. Face data stays on this device unless you export embeddings.</div>
+    </div>
+
+    <div class="setting-item">
+      <label style="display:flex;align-items:center;gap:10px;cursor:pointer;user-select:none;">
         <input type="checkbox" id="lazy-caption-toggle" style="width:16px;height:16px;accent-color:var(--primary);cursor:pointer;">
         Generate captions when viewing images (requires Chrome AI)
       </label>
@@ -1101,6 +1162,18 @@
         </div>
       </label>
       <div class="setting-hint">Higher = faster embedding. ⚠️ Too high may crash on low-memory devices.</div>
+    </div>
+
+    <div class="setting-item">
+      <label>Saved Embeddings</label>
+      <div style="display:flex;flex-wrap:wrap;gap:6px;">
+        <button id="bundle-export" class="bundle-btn">Export file</button>
+        <button id="bundle-import" class="bundle-btn">Import file</button>
+        <button id="bundle-folder" class="bundle-btn" title="Pick your photo folder; its embeddings are written into it as media-clusterer.mcemb">Save into folder…</button>
+      </div>
+      <input type="file" id="bundle-file" accept=".mcemb" hidden>
+      <div id="bundle-result" class="setting-hint"></div>
+      <div class="setting-hint">Moves embeddings and captions between devices, e.g. an overnight run on a desktop to your phone. Importing adds to what is here. A folder that holds a <code>media-clusterer.mcemb</code> is imported when you open it. Files are matched by SHA-256, so copies with a new modified date (phones, sync tools) still match.</div>
     </div>
 
     <div class="setting-item">
@@ -1132,6 +1205,81 @@
 </dialog>
 
 <!-- ── Model download fallback dialog (offline / corporate proxy) ─────────── -->
+<!-- ── Overnight embedding (src/overnight.ts) ──────────────────────────────── -->
+<div id="overnight" hidden role="dialog" aria-modal="true" aria-labelledby="overnight-title">
+  <div class="on-inner">
+    <h2 id="overnight-title">🌙 Overnight embedding</h2>
+    <div id="overnight-folder" class="on-dim"></div>
+    <section id="overnight-setup">
+      <p>Pick the models to run. Each one embeds every selected file it has not embedded yet, one model after another. Photos are not shown. Keep this tab open and in front; the screen is kept awake while it runs.</p>
+      <div id="overnight-models"></div>
+      <label id="overnight-sample-row" class="on-pick" hidden><input type="checkbox" id="overnight-sample"> <span id="overnight-sample-label"></span></label>
+      <label class="on-pick"><input type="checkbox" id="overnight-save-bundle"> When done, save the embeddings into this folder (media-clusterer.mcemb), for another device to import</label>
+      <details id="overnight-remote"><summary class="on-dim">Remote endpoint settings</summary></details>
+      <button id="overnight-start">Start</button><button id="overnight-cancel" class="secondary">Cancel</button>
+    </section>
+    <section id="overnight-run" hidden>
+      <div id="overnight-pct" aria-live="off">0%</div>
+      <div class="on-bar"><div id="overnight-bar"></div></div>
+      <div id="overnight-line" aria-live="polite"></div>
+      <div id="overnight-model-rows"></div>
+      <div id="overnight-stats" class="on-dim"></div>
+      <button id="overnight-stop" class="secondary">Stop</button><button id="overnight-close" hidden>Close</button>
+    </section>
+  </div>
+</div>
+
+<!-- ── Folder filter dialog: shown after every folder scan ─────────────────── -->
+<dialog id="filter-modal">
+  <article class="pico">
+    <header>
+      <p><strong>🔎 Filter folder</strong></p>
+    </header>
+    <form id="filter-form" method="dialog">
+      <div class="setting-item">
+        <label>Type</label>
+        <div class="filter-types">
+          <label><input type="checkbox" name="images"> 📷 Photos</label>
+          <label><input type="checkbox" name="videos"> ▶ Videos</label>
+        </div>
+      </div>
+      <div class="setting-item">
+        <label>Date taken</label>
+        <div class="filter-pair"><input type="date" name="createdFrom" aria-label="Taken from"> to <input type="date" name="createdTo" aria-label="Taken to"></div>
+        <div class="setting-hint">From EXIF; files without it use the modified date. Reads the start of each photo, so it is slower on big folders.</div>
+      </div>
+      <div class="setting-item">
+        <label>Date modified</label>
+        <div class="filter-pair"><input type="date" name="modifiedFrom" aria-label="Modified from"> to <input type="date" name="modifiedTo" aria-label="Modified to"></div>
+      </div>
+      <div class="setting-item">
+        <label>File size (MB)</label>
+        <div class="filter-pair"><input type="number" name="minSizeMB" min="0" step="any" placeholder="min" aria-label="Minimum size MB"> to <input type="number" name="maxSizeMB" min="0" step="any" placeholder="max" aria-label="Maximum size MB"></div>
+      </div>
+      <div class="setting-item">
+        <label>Video length (seconds)</label>
+        <div class="filter-pair"><input type="number" name="minDurationSec" min="0" step="any" placeholder="min" aria-label="Minimum video seconds"> to <input type="number" name="maxDurationSec" min="0" step="any" placeholder="max" aria-label="Maximum video seconds"></div>
+        <div class="setting-hint">Applies to videos only; photos are not affected. Videos whose length can't be read are left out.</div>
+      </div>
+      <div class="setting-item">
+        <label for="filter-embedded">Already embedded</label>
+        <select id="filter-embedded" name="embedded">
+          <option value="any">Don't care</option>
+          <option value="current">Yes, by the current model</option>
+          <option value="some-model">Yes, by any model</option>
+          <option value="none">No, by no model</option>
+        </select>
+      </div>
+      <footer>
+        <div id="filter-count" aria-live="polite" style="margin-bottom:10px;"></div>
+        <button type="button" id="filter-reset" class="secondary">Reset</button>
+        <button type="button" id="filter-cancel" class="secondary">Cancel</button>
+        <button type="submit" id="filter-load">Load</button>
+      </footer>
+    </form>
+  </article>
+</dialog>
+
 <dialog id="openai-consent-modal">
   <article class="pico">
     <header>
@@ -1234,7 +1382,7 @@
   flex-direction:column;overflow:hidden;
 ">
   <div style="display:flex;align-items:center;justify-content:space-between;padding:14px 18px;border-bottom:1px solid var(--border);flex-shrink:0;">
-    <span style="font-weight:600;font-size:14px;">EXIF Data</span>
+    <span id="exif-dialog-title" style="font-weight:600;font-size:14px;">EXIF Data</span>
     <button id="exif-dialog-close" style="background:none;border:none;color:var(--text-dim);font-size:18px;cursor:pointer;padding:0 4px;line-height:1;">✕</button>
   </div>
   <div id="exif-dialog-body" style="overflow-y:auto;padding:14px 18px;font-size:12px;font-family:ui-monospace,SFMono-Regular,Menlo,Monaco,Consolas,monospace;"></div>

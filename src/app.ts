@@ -6,10 +6,11 @@ import * as Sentry from '@sentry/browser'
 import './sentry'
 import exifr from '@modernized/exifr'
 import { pipeline, env, RawImage } from '@huggingface/transformers'
-import * as druid from '@saehrimnir/druidjs'
+import { projectInWorker } from './projection'
 import pLimit from 'p-limit'
 import { loadSapiens2, embedWithSapiens2 } from './sapiens2'
 import { loadVlm, embedWithVlm, embedTextWithVlm, disposeVlm, vlmDevice } from './vlm'
+import { median, recordBench, fastestAccelerator, webnnOrder, type Accelerator, type Candidate } from './benchStore'
 import { rankModels, rankProjections, strike, type DeviceCaps } from './modelRanking'
 import { MODEL_BADGES, PROJECTION_RANK } from './benchmarkRanks'
 import {
@@ -22,7 +23,10 @@ import {
   VLM_FRAME_PX,
   isPowerVRRenderer,
   USE_WEBNN,
-  useWebnn
+  useWebnn,
+  DRAFT_VIDEO_FRAMES,
+  videoDraftPrefix,
+  WEBNN_DEVICES
 } from './vlmTiers'
 import type { Sapiens2Session, Sapiens2Variant, Sapiens2FallbackReason } from './sapiens2'
 import {
@@ -63,8 +67,24 @@ import {
   cachePutBatch,
   cacheStats,
   captionGetBatch,
-  captionPutBatch
+  captionPutBatch,
+  cacheKeys,
+  cacheHasBatch,
+  exportAll
 } from './db'
+import { readProvenance, type Provenance } from './aiProvenance'
+import { loadFaceModels, findFaces, groupFaces, FACE_PREFIX, FACE_STRIDE, type FaceModels } from './faces'
+import { BUNDLE_FILE, encodeBundle, decodeBundle, rekeyBundle, sha256Hex, fileKeyOf } from './embeddingBundle'
+import { runOvernight, formatDuration, type ChildMsg, type OvernightModel, type OvernightStats, type RunMsg } from './overnight'
+import {
+  DEFAULT_FILTER,
+  applyFileFilter,
+  buildEmbeddedSets,
+  fileKey,
+  isVideoName,
+  type EmbeddedSets,
+  type FileFilter
+} from './fileFilter'
 import { getNextImageInDirection } from './spatial'
 import {
   THUMB_WORLD,
@@ -80,7 +100,7 @@ import {
 import '@picocss/pico/css/pico.conditional.min.css'
 import { computeOptimalBatchSize, getMemoryPressure } from './hardware'
 import { embedBatchAdaptive, createAdaptiveBatcher } from './batching'
-import { mountChrome, setStatus, setProgress, showToast } from './ui/chrome'
+import { mountChrome, setStatus, setProgress as setProgressUi, showToast } from './ui/chrome'
 import type {
   AppState,
   Camera,
@@ -115,6 +135,11 @@ function applyModelEnv() {
 }
 
 // ── Constants ────────────────────────────────────────────────────────────────
+// A hidden overnight worker frame (src/overnight.ts): embeds the files its parent
+// posts, writes the cache, and never touches settings or shows the setup wizard.
+const OVERNIGHT_CHILD = new URLSearchParams(location.search).has('overnight-child')
+const postToParent = (m: ChildMsg) => window.parent.postMessage(m, location.origin)
+
 const IMAGE_EXTS = new Set([
   'jpg',
   'jpeg',
@@ -134,7 +159,7 @@ const IS_MOBILE = /iPhone|iPad|iPod|Android/i.test(navigator.userAgent)
 const BATCH_SIZE = IS_MOBILE ? 4 : 16 // fallback before settings load
 const MAX_DRAW_PER_FRAME = IS_MOBILE ? 150 : 400
 const MAX_THUMBNAILS_CACHE = 2000 // Max decoded thumbnails to keep in memory (LRU)
-const MAX_FULL_IMAGES = 100 // Max full-res images to keep in memory (LRU)
+const FULL_TILE_BUDGET = (IS_MOBILE ? 128 : 256) * 1024 * 1024 // decoded bytes of zoomed-in tiles (LRU)
 const CLUSTER_COLORS = [
   '#f87171',
   '#fb923c',
@@ -297,6 +322,7 @@ const DEFAULT_SETTINGS: Settings = {
   modelVariant: 'gpu' in navigator || USE_WEBNN ? 'embeddinggemma2' : NO_WEBGPU_MODEL,
   embedProfile: 'auto',
   enableLazyCaption: false,
+  findFaces: false,
   doNotTrack: false,
   customModelHost: '',
   openai: { baseUrl: '', model: '', maxImageWidth: 384 }
@@ -346,6 +372,9 @@ const state: AppState = {
 const camera: Camera = { x: 0, y: 0, scale: 1 }
 
 const WEBGPU_HELP_KEY = 'mc_hideWebGpuHelp'
+// Set while the WebNN model loads. WebNN holds the whole ~880 MB model several times over; on an 8 GB
+// Chromebook the OS killed the tab mid-load (npu-test.html). Still set at the next start = that happened.
+const WEBNN_LOADING_KEY = 'mc_webnnLoading'
 
 /**
  * Tell a Chromium user how to turn WebGPU on when the browser has it but
@@ -429,9 +458,18 @@ function zeroVector(): Float32Array {
 }
 
 /** zeroVector() for file `idx`, recorded so the map can badge or hide it. */
-function failedVector(idx: number): Float32Array {
+function failedVector(idx: number, reason: string): Float32Array {
   embedFailed.add(idx)
+  if (/^(no frame could be|could not) decode/.test(reason)) undecodable.add(idx)
+  // Without a reason the end-of-run report says only "1/100 failed" (Bugsink bc6155f9).
+  embedFailReason ||= reason
   return zeroVector()
+}
+/** End-of-run failure line. A corrupt file is not an app error, so only model failures reach Bugsink. */
+function reportEmbedFailures(total: number) {
+  const why = embedFailReason ? `: ${embedFailReason}` : ''
+  const log = undecodable.size === embedFailed.size ? console.warn : console.error
+  log(`Embedding failed for ${embedFailed.size}/${total} files (${state.settings.modelVariant})${why}`)
 }
 let lazyCaptionManager: ChromeAISessionManager | null = null // On-demand caption for non-chrome-ai modes
 let captionAbortController: AbortController | null = null // Cancels in-flight lazy caption
@@ -448,6 +486,11 @@ let cameraFollow = true
 
 // ── Helpers ──────────────────────────────────────────────────────────────────
 const welcomeEl = document.getElementById('welcome')!
+// Overnight child windows report model-load progress to their parent; the bar itself is Solid-rendered.
+const setProgress = (pct: number) => {
+  if (OVERNIGHT_CHILD && state.phase === 'loading_model') postToParent({ type: 'loading', pct })
+  setProgressUi(pct)
+}
 /** The first-load card stands in for the empty map until files load. */
 function showWelcome(show: boolean) {
   welcomeEl.hidden = !show
@@ -514,8 +557,7 @@ function updateDeviceBadge() {
   }
 }
 
-function currentCachePrefix(): string {
-  const v = state.settings.modelVariant
+function currentCachePrefix(v: ModelVariant = state.settings.modelVariant): string {
   if (v === 'openai') {
     // Computed from settings, not from `remoteConfig`, so the settings panel
     // can show a cache count before the endpoint has ever been contacted.
@@ -627,18 +669,18 @@ async function collectImages(
   await walk(currentHandle, '')
 
   // Phase 2: fetch File objects only for the selected refs.
-  const files: PhotoFile[] = []
-  for (const ref of refs) {
-    const file = await ref.handle.getFile()
-    files.push({
-      name: ref.name,
-      size: file.size,
-      lastModified: file.lastModified,
-      file,
-      objectURL: null
-    })
-  }
-  return files
+  // In parallel: one at a time took ~22 s for 100k files, since each call is a browser IPC round trip.
+  const limit = pLimit(64)
+  let done = 0
+  return Promise.all(
+    refs.map((ref) =>
+      limit(async () => {
+        const file = await (ref.handle as FileSystemFileHandle).getFile()
+        if (++done % 2000 === 0) setStatus(`Reading file info… ${done}/${refs.length}`)
+        return { name: ref.name, size: file.size, lastModified: file.lastModified, file, objectURL: null }
+      })
+    )
+  )
 }
 
 // ── Demo images loader ──────────────────────────────────────────────────────
@@ -718,6 +760,7 @@ async function extractVideoFrames(file: File, n: number, px: number): Promise<Im
     let cursor = 0
     let settled = false
     let probingDuration = false
+    let timer: ReturnType<typeof setTimeout> | undefined
 
     // video.remove() is a no-op when the element was never added to the DOM.
     // The only way to release a WebMediaPlayer in Chrome is: pause → clear src → load().
@@ -738,6 +781,7 @@ async function extractVideoFrames(file: File, n: number, px: number): Promise<Im
     const finish = () => {
       if (settled) return
       settled = true
+      clearTimeout(timer)
       cleanup()
       resolve(frames)
     }
@@ -781,9 +825,20 @@ async function extractVideoFrames(file: File, n: number, px: number): Promise<Im
     }
 
     video.onerror = () => {
-      console.debug('Video load error (unsupported format):', file.name)
+      // MEDIA_ERR_NETWORK on a blob: is usually a truncated file (index points past EOF) or one changed since it was picked.
+      const e = video.error
+      console.debug(`Video load error (${e ? `code ${e.code}${e.message ? `: ${e.message}` : ''}` : 'unknown'}):`, file.name)
       finish()
     }
+
+    // A seek that never completes, or a file whose drive is still fetching it, would hold the run for good. An
+    // overnight frame that hears nothing for 5 minutes is killed and its chunk halved down to the culprit,
+    // a stall per halving: hours for one video. Give up and keep the frames taken so far.
+    const limit = (window as Window & { __mcFrameTimeoutMs?: number }).__mcFrameTimeoutMs ?? 60_000
+    timer = setTimeout(() => {
+      console.debug(`Video frame extraction timed out after ${limit / 1000}s:`, file.name)
+      finish()
+    }, limit)
 
     video.src = url
   })
@@ -816,6 +871,11 @@ function lazyDecodeThumbnail(idx: number) {
   const ext = f.name.split('.').pop()?.toLowerCase() ?? ''
 
   const done = (bm: ImageBitmap | null) => {
+    // The file list was replaced mid-decode: this bitmap belongs to an old file.
+    if (state.files[idx] !== f) {
+      bm?.close()
+      return
+    }
     state.thumbnails[idx] = bm
     thumbDecoding.delete(idx)
 
@@ -846,11 +906,11 @@ function lazyDecodeThumbnail(idx: number) {
   if (VIDEO_EXTS.has(ext)) {
     videoFrameLimit(() => extractVideoFrame(f.file))
       .then((result) => {
-        if (!result) thumbFailed.add(idx)
+        if (!result && state.files[idx] === f) thumbFailed.add(idx)
         done(result)
       })
       .catch((err) => {
-        thumbFailed.add(idx)
+        if (state.files[idx] === f) thumbFailed.add(idx)
         done(null)
       })
   } else {
@@ -906,6 +966,7 @@ async function embedText(text: string): Promise<Float32Array> {
 
 // ── Text search (exact cosine scan over normalized vectors) ─────────────────
 async function searchImages(query: string) {
+  selectPerson(null)
   if (!query.trim() || !state.vectors.length) {
     state.searchResults = null
     state.searchQuery = ''
@@ -939,12 +1000,207 @@ async function searchImages(query: string) {
   }
 }
 
+// ── Faces: find, group into people, highlight a person ──────────────────────
+let faceModels: Promise<FaceModels> | null = null
+let activePerson: number | null = null
+let people: { files: number[]; best: { file: number; box: Float32Array } }[] = []
+let facesRun = 0
+
+/** Find faces in the open folder's photos (cached under FACE_PREFIX), then show the People strip. */
+async function runFaces() {
+  if (!state.settings.findFaces) return
+  const run = ++facesRun
+  const files = state.files
+  const keys = files.map((f) => `${FACE_PREFIX}${makeCacheKey(f)}` as CacheKey)
+  const found = await cacheGetBatch(keys)
+  const todo = files.flatMap((f, i) => (found[i] || VIDEO_EXTS.has(f.name.split('.').pop()?.toLowerCase() ?? '') ? [] : [i]))
+  if (todo.length) {
+    try {
+      setStatus('Loading face models…')
+      faceModels ??= loadFaceModels(state.settings.customModelHost || undefined)
+      const m = await faceModels
+      const batch: [CacheKey, Float32Array][] = []
+      for (let n = 0; n < todo.length; n++) {
+        if (run !== facesRun || state.files !== files) return // another folder opened meanwhile
+        const i = todo[n]
+        try {
+          const full = await createImageBitmap(files[i].file)
+          const k = Math.min(1, 1280 / Math.max(full.width, full.height))
+          const bmp = await createImageBitmap(full, { resizeWidth: Math.round(full.width * k), resizeHeight: Math.round(full.height * k) })
+          full.close()
+          found[i] = await findFaces(m, bmp)
+          bmp.close()
+          batch.push([keys[i], found[i]!])
+        } catch (err) {
+          console.warn('Face detection failed for one file:', files[i].name, (err as Error).message)
+        }
+        if (batch.length >= 20 || n === todo.length - 1) await cachePutBatch(batch.splice(0))
+        if (n % 10 === 0) setStatus(`Finding faces… ${n + 1} / ${todo.length}`)
+        await yieldMain()
+      }
+    } catch (err) {
+      faceModels = null
+      showToast(`Face detection unavailable: ${(err as Error).message}`, 'warn', 10000)
+      return
+    }
+  }
+  // One entry per face, then people with faces in at least two photos, biggest first.
+  const owner: number[] = []
+  const vecs: Float32Array[] = []
+  const boxes: Float32Array[] = []
+  found.forEach((p, i) => {
+    for (let o = 0; p && o + FACE_STRIDE <= p.length; o += FACE_STRIDE) {
+      owner.push(i)
+      boxes.push(p.subarray(o, o + 5))
+      vecs.push(p.subarray(o + 5, o + FACE_STRIDE))
+    }
+  })
+  const ids = groupFaces(vecs, owner)
+  const byPerson = new Map<number, number[]>()
+  ids.forEach((p, f) => byPerson.set(p, [...(byPerson.get(p) ?? []), f]))
+  const list = [...byPerson.values()]
+    .map((faces) => ({
+      files: [...new Set(faces.map((f) => owner[f]))],
+      best: faces.reduce((b, f) => (boxes[f][4] * boxes[f][2] > boxes[b][4] * boxes[b][2] ? f : b))
+    }))
+    .sort((a, b) => b.files.length - a.files.length)
+    .slice(0, 60)
+    .map((p) => ({ files: p.files, best: { file: owner[p.best], box: boxes[p.best] } }))
+  if (run !== facesRun) return
+  showPeople(list)
+  const inPhotos = found.filter((p) => p && p.length).length
+  const repeat = list.filter((p) => p.files.length >= 2).length
+  setStatus(
+    vecs.length === 0
+      ? `No faces found in ${todo.length ? 'the' : 'these'} ${files.length.toLocaleString()} files`
+      : `${vecs.length.toLocaleString()} faces in ${inPhotos.toLocaleString()} photos · ${byPerson.size.toLocaleString()} people, ${repeat.toLocaleString()} in more than one photo`
+  )
+}
+
+function showPeople(list: typeof people) {
+  people = list
+  selectPerson(null)
+  const strip = document.getElementById('people-strip')!
+  strip.hidden = list.length === 0
+  strip.replaceChildren(
+    ...list.map((p, i) => {
+      const b = document.createElement('button')
+      b.type = 'button'
+      b.setAttribute('aria-pressed', 'false')
+      b.setAttribute('aria-label', `Person ${i + 1}, ${p.files.length} photos`)
+      b.title = `${p.files.length} photos`
+      const c = document.createElement('canvas')
+      c.width = c.height = 96
+      const n = document.createElement('span')
+      n.textContent = String(p.files.length)
+      b.append(c, n)
+      b.addEventListener('click', () => selectPerson(activePerson === i ? null : i))
+      void drawFaceChip(c, state.files[p.best.file].file, p.best.box)
+      return b
+    })
+  )
+}
+
+async function drawFaceChip(c: HTMLCanvasElement, file: File, box: Float32Array) {
+  try {
+    const bmp = await createImageBitmap(file, { resizeWidth: 512 })
+    const [x, y, w, h] = [box[0] * bmp.width, box[1] * bmp.height, box[2] * bmp.width, box[3] * bmp.height]
+    const side = Math.max(w, h) * 1.3 // a little margin around the face
+    c.getContext('2d')!.drawImage(bmp, x + w / 2 - side / 2, y + h / 2 - side / 2, side, side, 0, 0, c.width, c.height)
+    bmp.close()
+  } catch (_) {
+    // undecodable now: the chip stays blank but still works
+  }
+}
+
+function selectPerson(i: number | null) {
+  const was = activePerson
+  activePerson = i
+  document.querySelectorAll('#people-strip button').forEach((b, j) => b.setAttribute('aria-pressed', String(j === i)))
+  if (i !== null) {
+    state.searchResults = Int32Array.from(people[i].files)
+    state.searchScores = null
+    state.searchQuery = ''
+    dom.searchInput.value = ''
+  } else if (was !== null) state.searchResults = null
+  scheduleRender()
+}
+
 // ── Canvas ───────────────────────────────────────────────────────────────────
-const fullImages = new Map<number, HTMLImageElement>() // index → HTMLImageElement
-const fullImageLRU = new Set<number>() // LRU tracking for full-res images
+// Zoomed-in tiles are bitmaps resized near their on-screen size: a decoded 12 MP original is 48 MB.
+interface FullTile {
+  bmp: ImageBitmap
+  px: number // long-side bucket it was decoded at
+  frame: number // last frame that drew it
+}
+const fullImages = new Map<number, FullTile>() // index → tile, least recently drawn first
+const fullPending = new Map<number, { px: number; frame: number }>() // index → queued or running decode
+const fullFailed = new Set<number>() // undecodable files, so render() does not retry them every frame
+let fullBytes = 0 // decoded bytes held by fullImages
+let fullFrame = 0
+const fullDecodeLimit = pLimit(4)
+
+function dropFullTile(i: number) {
+  const t = fullImages.get(i)
+  if (!t) return
+  fullBytes -= t.bmp.width * t.bmp.height * 4
+  t.bmp.close()
+  fullImages.delete(i)
+}
+
+function clearFullTiles(filesChanged: boolean) {
+  for (const t of fullImages.values()) t.bmp.close()
+  fullImages.clear()
+  fullPending.clear() // decodes still running see their job gone and close their bitmap
+  fullBytes = 0
+  if (filesChanged) fullFailed.clear()
+}
+
+/** Closes tiles the current frame did not draw, oldest first, until at most `limit` bytes are held. */
+function evictStaleFullTiles(limit: number) {
+  for (const [i, t] of fullImages) {
+    if (fullBytes <= limit || t.frame === fullFrame) break
+    dropFullTile(i)
+  }
+}
+
+function requestFullTile(i: number, px: number) {
+  const f = state.files[i]
+  const job = { px, frame: fullFrame }
+  fullPending.set(i, job)
+  void fullDecodeLimit(async () => {
+    if (fullPending.get(i) !== job) return // scrolled away or files replaced while queued
+    const thumb = state.thumbnails[i]
+    let bmp: ImageBitmap | null = null
+    try {
+      // px bounds the long side; the thumbnail, when still cached, says which side that is.
+      bmp = await createImageBitmap(f.file, {
+        ...(thumb && thumb.height > thumb.width ? { resizeHeight: px } : { resizeWidth: px }),
+        resizeQuality: 'medium'
+      })
+    } catch {
+      // undecodable: recorded below
+    }
+    const current = fullPending.get(i) === job
+    if (current) fullPending.delete(i)
+    if (!current || state.files[i] !== f) {
+      bmp?.close()
+      return
+    }
+    if (!bmp) {
+      fullFailed.add(i)
+      return
+    }
+    dropFullTile(i) // the smaller bucket this one replaces
+    fullImages.set(i, { bmp, px, frame: job.frame })
+    fullBytes += bmp.width * bmp.height * 4
+    scheduleRender()
+  })
+}
 const thumbDecoding = new Set<number>() // indices currently being decoded
 const thumbFailed = new Set<number>() // indices where video frame extraction permanently failed
 const embedFailed = new Set<number>() // indices whose embedding failed (zero vector stand-in)
+const undecodable = new Set<number>() // subset of embedFailed: the file itself could not be decoded
 let hideFailed = false
 let embedFailReason = '' // first error message of the run, shown in the end-of-run toast
 const isHidden = (i: number) => hideFailed && embedFailed.has(i)
@@ -1046,12 +1302,11 @@ function resetAll() {
   for (const bmp of state.thumbnails) {
     if (bmp?.close) bmp.close()
   }
-  for (const img of fullImages.values()) img.src = ''
-  fullImages.clear()
-  fullImageLRU.clear()
+  clearFullTiles(true)
   thumbDecoding.clear()
   thumbFailed.clear()
   embedFailed.clear()
+  undecodable.clear()
   embedFailReason = ''
   updateFailedChip()
   thumbnailLRU.clear()
@@ -1140,7 +1395,8 @@ function render() {
   const drawSize = THUMB_WORLD * s
   const half = drawSize / 2
   const useFull = drawSize > FULL_LOD_SIZE
-  const drawnFull = useFull ? new Set<number>() : null
+  if (useFull) fullFrame++
+  const fullMisses: [index: number, px: number][] = []
 
   let currentActive = state.lastViewedIndex
 
@@ -1173,7 +1429,11 @@ function render() {
 
   // Matches inside the cutoff shrink from full size (best) to 35% (last kept);
   // everything past it is small and dim.
-  const keep = Math.max(1, Math.ceil((pts.length * state.settings.searchPercent) / 100))
+  // A person's photos are all matches; a text search keeps its top percent.
+  const keep =
+    activePerson !== null && state.searchResults
+      ? state.searchResults.length
+      : Math.max(1, Math.ceil((pts.length * state.settings.searchPercent) / 100))
 
   for (const i of visibleIndices) {
     if (isHidden(i)) continue
@@ -1183,6 +1443,8 @@ function render() {
     let alphaMultiplier = 1.0
     let highlightBorder = null
     let isSelected = i === currentActive
+    let imgW = 0 // drawn image box, for the type badge
+    let imgH = 0
     let sizeMul = 1
 
     if (state.searchResults) {
@@ -1209,45 +1471,25 @@ function render() {
         : '#6b7280')
     let drawn = false
 
-    if (useFull && drawnFull) {
-      drawnFull.add(i)
-      let fullImg = fullImages.get(i)
-      if (!fullImg) {
-        // Evict LRU full images if over limit
-        while (fullImageLRU.size >= MAX_FULL_IMAGES) {
-          const lruIdx = fullImageLRU.values().next().value
-          if (lruIdx !== undefined) {
-            fullImageLRU.delete(lruIdx)
-            const oldImg = fullImages.get(lruIdx)
-            if (oldImg) oldImg.src = ''
-            fullImages.delete(lruIdx)
-          }
-        }
-
-        // Ensure objectURL exists
-        const f = state.files[i]
-        if (!f) continue
-        if (!f.objectURL) f.objectURL = URL.createObjectURL(f.file)
-
-        fullImg = new Image()
-        fullImg.onload = () => {
-          if (fullImg) {
-            fullImg
-              .decode()
-              .then(() => scheduleRender())
-              .catch(() => scheduleRender())
-          }
-        }
-        fullImg.src = f.objectURL
-        fullImages.set(i, fullImg)
+    const file = state.files[i]
+    // A video is never a tile source: createImageBitmap would read the whole file just to reject it.
+    if (useFull && file && !isVideoName(file.name)) {
+      const want = ds <= 512 ? 512 : 1024 // zoom stops at scale 20, a 960 px tile
+      const tile = fullImages.get(i)
+      if (tile) {
+        tile.frame = fullFrame
+        fullImages.delete(i)
+        fullImages.set(i, tile)
+      }
+      if ((!tile || tile.px < want) && !fullFailed.has(i)) {
+        const job = fullPending.get(i)
+        if (job) job.frame = fullFrame
+        else fullMisses.push([i, want])
       }
 
-      // Update LRU for full image access
-      fullImageLRU.delete(i)
-      fullImageLRU.add(i)
-
-      if (fullImg.complete && fullImg.naturalWidth > 0) {
-        const ratio = fullImg.naturalWidth / fullImg.naturalHeight
+      if (tile) {
+        const fullImg = tile.bmp
+        const ratio = fullImg.width / fullImg.height
         const dw = ratio >= 1 ? ds : ds * ratio
         const dh = ratio >= 1 ? ds / ratio : ds
         ctx.globalAlpha = 0.9 * alphaMultiplier
@@ -1258,6 +1500,8 @@ function render() {
           ? Math.max(3, 4 * Math.min(s, 1))
           : Math.max(1.5, 2 * Math.min(s, 1))
         ctx.strokeRect(sx - dw / 2, sy - dh / 2, dw, dh)
+        imgW = dw
+        imgH = dh
         drawn = true
       }
     }
@@ -1281,6 +1525,8 @@ function render() {
           ? Math.max(3, 4 * Math.min(s, 1))
           : Math.max(1.5, 2 * Math.min(s, 1))
         ctx.strokeRect(sx - dw / 2, sy - dh / 2, dw, dh)
+        imgW = dw
+        imgH = dh
       } else {
         const r = isSelected ? Math.max(5, half * 0.4) : Math.max(3, half * 0.3)
         ctx.beginPath()
@@ -1297,6 +1543,9 @@ function render() {
       }
     }
 
+    if (Math.min(imgW, imgH) >= 20)
+      drawTypeBadge(ctx, sx - imgW / 2, sy + imgH / 2, Math.min(imgW, imgH), isVideoName(state.files[i]?.name ?? ''))
+
     // When every file failed a badge on each says nothing; the chip and toast do.
     if (embedFailed.has(i) && embedFailed.size < pts.length && drawSize >= 12)
       drawFailedBadge(ctx, sx + half, sy - half, drawSize)
@@ -1305,20 +1554,23 @@ function render() {
   drawClusterLabels(ctx, pts, s, cxW, cyW, drawSize)
   drawFolderLabels(ctx, pts, s, cxW, cyW, drawSize)
 
-  if (useFull && drawnFull) {
-    // Evict full images that weren't drawn this frame
-    for (const [idx, img] of fullImages) {
-      if (!drawnFull.has(idx)) {
-        img.src = ''
-        fullImages.delete(idx)
-        fullImageLRU.delete(idx)
-      }
+  if (useFull) {
+    let pending = 0
+    for (const [i, job] of fullPending) {
+      if (job.frame !== fullFrame) fullPending.delete(i)
+      else pending += job.px * job.px * 4
     }
+    for (const [i, px] of fullMisses) {
+      const need = px * px * 4
+      evictStaleFullTiles(FULL_TILE_BUDGET - pending - need)
+      // The tiles on screen fill the budget: the rest stay thumbnails rather than evict each other.
+      if (fullBytes + pending + need > FULL_TILE_BUDGET) break
+      requestFullTile(i, px)
+      pending += need
+    }
+    evictStaleFullTiles(FULL_TILE_BUDGET - pending)
   } else {
-    // Full-res disabled, clear all
-    for (const img of fullImages.values()) img.src = ''
-    fullImages.clear()
-    fullImageLRU.clear()
+    clearFullTiles(false)
   }
 }
 
@@ -1448,6 +1700,39 @@ function zoomToCluster(cluster: number) {
 }
 
 /** Red "!" disc on a thumbnail's top-right corner: its embedding failed. */
+/** Small, translucent corner mark: ▶ for a video, a picture frame for a photo. */
+function drawTypeBadge(ctx: CanvasRenderingContext2D, x: number, y: number, size: number, video: boolean) {
+  const r = Math.min(8, Math.max(4, size * 0.09))
+  const cx = x + r + 2
+  const cy = y - r - 2
+  ctx.globalAlpha = 0.55
+  ctx.fillStyle = '#000'
+  ctx.beginPath()
+  ctx.arc(cx, cy, r, 0, Math.PI * 2)
+  ctx.fill()
+  ctx.globalAlpha = 0.85
+  ctx.fillStyle = '#fff'
+  ctx.strokeStyle = '#fff'
+  ctx.lineWidth = 1
+  ctx.beginPath()
+  if (video) {
+    ctx.moveTo(cx - r * 0.3, cy - r * 0.45)
+    ctx.lineTo(cx + r * 0.5, cy)
+    ctx.lineTo(cx - r * 0.3, cy + r * 0.45)
+    ctx.closePath()
+    ctx.fill()
+  } else {
+    // a frame with a mountain line
+    ctx.strokeRect(cx - r * 0.5, cy - r * 0.4, r, r * 0.8)
+    ctx.moveTo(cx - r * 0.5, cy + r * 0.4)
+    ctx.lineTo(cx - r * 0.1, cy)
+    ctx.lineTo(cx + r * 0.5, cy + r * 0.4)
+    ctx.closePath()
+    ctx.fill()
+  }
+  ctx.globalAlpha = 1
+}
+
 function drawFailedBadge(ctx: CanvasRenderingContext2D, x: number, y: number, size: number) {
   const r = Math.min(10, Math.max(5, size * 0.12))
   ctx.beginPath()
@@ -1481,56 +1766,8 @@ async function runProjection(
   if (vectors.length < 3) return vectors.map((_, i) => [i, 0])
   try {
     if (!silent) setStatus(`Projecting with ${method}…`)
-    // Druid accepts Float64Array rows directly; copy each f32 row to f64
-    // transiently instead of materializing a number[][] of the whole dataset.
-    const matrix = druid.Matrix.from(vectors.map((v) => Float64Array.from(v)))
-    let result: druid.Matrix
-
-    // Small yield to allow UI update
-    await yieldMain()
-
-    switch (method) {
-      case 'TSNE':
-        result = new druid.TSNE(matrix, {
-          d: 2,
-          perplexity: Math.min(30, Math.floor(vectors.length / 3))
-        }).transform()
-        break
-      case 'PCA':
-        result = new druid.PCA(matrix, { d: 2 }).transform()
-        break
-      case 'ISOMAP':
-        result = new druid.ISOMAP(matrix, {
-          d: 2,
-          neighbors: nNeighbors
-        }).transform()
-        break
-      case 'LLE':
-        result = new druid.LLE(matrix, {
-          d: 2,
-          neighbors: nNeighbors
-        }).transform()
-        break
-      case 'MDS':
-        result = new druid.MDS(matrix, { d: 2 }).transform()
-        break
-      case 'SAMMON':
-        result = new druid.SAMMON(matrix, { d: 2 }).transform()
-        break
-      case 'TriMap':
-        result = new druid.TriMap(matrix, { d: 2 }).transform()
-        break
-      case 'UMAP':
-      default:
-        result = new druid.UMAP(matrix, {
-          d: 2,
-          n_neighbors: nNeighbors,
-          local_connectivity: 1
-        }).transform()
-        break
-    }
-
-    return result.to2dArray().map((row) => Array.from(row))
+    // DruidJS runs in a worker (src/projectionWorker.ts); its transform() is one long synchronous call.
+    return await projectInWorker(vectors, method, nNeighbors)
   } catch (err) {
     setStatus(`${method} projection failed: ${(err as Error).message}`)
     throw err
@@ -1662,6 +1899,13 @@ async function loadModelOnce(signal?: AbortSignal) {
     setStatus(`Loading ${tier.id} (${tier.downloadMB} MB)…`)
     try {
       activeEmbeddingDim = tier.visionDim
+      if (tier.backend === 'webnn') {
+        try {
+          localStorage.setItem(WEBNN_LOADING_KEY, __GIT_COMMIT__)
+        } catch {
+          /* storage full: the crash guard is lost, the load is not */
+        }
+      }
       await loadVlm(state.settings.modelVariant, normalizeHost(state.settings.customModelHost), (pct) => {
         setProgress(pct)
         setStatus(`Downloading ${tier.id}… ${pct.toFixed(0)}%`)
@@ -1669,6 +1913,8 @@ async function loadModelOnce(signal?: AbortSignal) {
     } catch (err) {
       signal?.throwIfAborted()
       throw err
+    } finally {
+      localStorage.removeItem(WEBNN_LOADING_KEY)
     }
     vlmTier = tier
     updateDeviceBadge()
@@ -2052,6 +2298,8 @@ async function loadModel(signal?: AbortSignal) {
       // which describes a failed *model download*. A remote endpoint rejecting
       // a key produces the same words, and offering to upload .onnx files in
       // response would be nonsense — this mode downloads no model at all.
+      // A worker frame has nobody to answer the fallback dialog; its parent retries or gives up.
+      if (OVERNIGHT_CHILD) throw err
       if (state.settings.modelVariant !== 'openai' && isDownloadError(err)) {
         const choice = await showModelFallbackModal(state.settings.modelVariant)
         if (choice) {
@@ -2105,7 +2353,9 @@ async function resizeForEmbedding(file: File): Promise<RawImage | null> {
 // future parent/child opens hit directly.
 async function readCachedEmbeddings(
   files: PhotoFile[],
-  cachePrefix: string
+  cachePrefix: string,
+  /** Namespace of quick video vectors, used for a video with no vector under `cachePrefix`. */
+  draftPrefix: string | null = null
 ): Promise<{
   keys: CacheKey[]
   cached: (Float32Array | null)[]
@@ -2126,18 +2376,27 @@ async function readCachedEmbeddings(
     }
   })
 
+  const draftForFile: number[] = [] // queryKeys index -> file index
+  if (draftPrefix) {
+    files.forEach((f, i) => {
+      if (!isVideoName(f.name)) return
+      draftForFile[queryKeys.length] = i
+      queryKeys.push(`${draftPrefix}${makeCacheKey(f)}` as CacheKey)
+    })
+  }
+
   const results = await cacheGetBatch(queryKeys)
   const cached = results.slice(0, files.length)
   const migrate: [CacheKey, Float32Array][] = []
 
+  // Legacy keys come before draft ones in queryKeys, so an old full vector beats a quick one.
   for (let q = files.length; q < results.length; q++) {
-    const i = legacyForFile[q]
-    if (i === undefined || cached[i]) continue // new key already hit
     const v = results[q]
-    if (v) {
-      cached[i] = v
-      migrate.push([keys[i], v])
-    } // migrate to new key
+    const i = legacyForFile[q] ?? draftForFile[q]
+    if (i === undefined || cached[i] || !v) continue // new key already hit
+    cached[i] = v
+    // Legacy vectors move to the new key; a quick vector must never be written as a full one.
+    if (legacyForFile[q] !== undefined) migrate.push([keys[i], v])
   }
   return { keys, cached, migrate }
 }
@@ -2165,7 +2424,55 @@ function fitInto(pts: Point[], ref: readonly Point[]): Point[] {
   return pts.map((p): Point => [b.cx + (p[0] - a.cx) * k, b.cy + (p[1] - a.cy) * k])
 }
 
-async function embedAll(files: PhotoFile[]) {
+type EmbedStop = 'ok' | 'gpu-lost' | 'low-memory'
+interface EmbedOptions {
+  /** Overnight worker frame: no map, no projection, nothing kept for display. */
+  headless?: boolean
+  onProgress?: (done: number, total: number) => void
+  /** Stop early once less than this share of the JS heap is free (default 0.2). */
+  minFreeRatio?: number
+  /** Overnight quick pass: videos from DRAFT_VIDEO_FRAMES frames, written under videoDraftPrefix. */
+  draft?: boolean
+}
+let lastEmbedStop: EmbedStop = 'ok'
+
+// Milliseconds the worker took per still photo this run, for recordAppBench.
+let appStillMs: number[] = []
+
+/**
+ * A real run's photo speed, remembered next to the benchmark page's (src/benchStore.ts) so the accelerator
+ * choice uses what the app actually runs. The first photo pays warm-up and is left out.
+ */
+function recordAppBench() {
+  const ms = appStillMs.slice(1)
+  appStillMs = []
+  if (ms.length < 3 || !vlmTier) return
+  recordBench({ at: Date.now(), source: 'app', device: vlmDevice(), dtype: vlmTier.dtype, embedMs: median(ms), n: ms.length })
+}
+
+async function embedAll(files: PhotoFile[], opts: EmbedOptions = {}) {
+  // Models and embeddings are best-effort storage until this is granted. Not awaited: it may prompt.
+  void navigator.storage?.persist?.().catch(() => false)
+  appStillMs = []
+  try {
+    // A headless (overnight) frame's parent already holds the wake lock.
+    if (opts.headless) return await embedAllInner(files, opts)
+    awakeWanted++
+    void keepAwake()
+    try {
+      return await embedAllInner(files, opts)
+    } finally {
+      if (--awakeWanted === 0) void overnightWakeLock?.release().catch(() => {})
+    }
+  } finally {
+    recordAppBench()
+  }
+}
+
+async function embedAllInner(files: PhotoFile[], opts: EmbedOptions = {}) {
+  const headless = opts.headless ?? false
+  const minFreeRatio = opts.minFreeRatio ?? 0.2
+  lastEmbedStop = 'ok'
   state.phase = 'embedding'
   const vectors = new Array<Float32Array>(files.length)
   let cacheHits = 0
@@ -2177,6 +2484,10 @@ async function embedAll(files: PhotoFile[]) {
   const grid = state.points
   let projecting = false
   let lastProjection = 0
+  // Grows with the projection's own cost, so a big folder isn't re-projected back to back.
+  let projectionEvery = 2500
+  // Batch-of-one models would otherwise pay one IndexedDB transaction per file.
+  let lastFlush = performance.now()
 
   const isSapiens2 = state.settings.modelVariant.startsWith('sapiens2')
   const isChromeAI = state.settings.modelVariant === 'chrome-ai'
@@ -2193,7 +2504,12 @@ async function embedAll(files: PhotoFile[]) {
   // ternary chain that currentCachePrefix() already implements; the two are now
   // one function, so the settings panel's cache count and the keys actually
   // written cannot disagree.
-  const cachePrefix = currentCachePrefix()
+  const variantDraftPrefix = videoDraftPrefix(state.settings.modelVariant)
+  const draft = !!opts.draft && variantDraftPrefix !== null
+  const cachePrefix = draft ? variantDraftPrefix : currentCachePrefix()
+  // A video that only has its quick vector counts as embedded, except in a worker frame, whose whole job is
+  // to write the vector the quick one stands in for.
+  const draftFallback = headless || draft ? null : variantDraftPrefix
 
   for (let i = 0; i < files.length; ) {
     // Remote batches are bounded by request size, not GPU memory, so the
@@ -2206,7 +2522,7 @@ async function embedAll(files: PhotoFile[]) {
 
     // One IDB transaction for the whole batch, with legacy-key fallback so
     // embeddings cached by older builds (full-path keys) are reused and migrated.
-    const { keys, cached, migrate } = await readCachedEmbeddings(batch, cachePrefix)
+    const { keys, cached, migrate } = await readCachedEmbeddings(batch, cachePrefix, draftFallback)
     if (migrate.length > 0) writeQueue.push(...migrate)
 
     // Width guard: a cached vector of the wrong width is from a different
@@ -2223,6 +2539,8 @@ async function embedAll(files: PhotoFile[]) {
     // ImageBitmap[] entries are VLM frame groups: several frames for a video,
     // one for a still, pooled to a single vector by the worker.
     const missInputs: (File | RawImage | ImageBitmap | ImageBitmap[] | string)[] = []
+    // Headless: video frames that would have been display thumbnails, closed after this batch.
+    const tempBitmaps: ImageBitmap[] = []
 
     await Promise.all(
       batch.map(async (f, bi) => {
@@ -2237,7 +2555,8 @@ async function embedAll(files: PhotoFile[]) {
             if (!thumb) thumbFailed.add(idx)
           }
           if (thumb) {
-            if (!state.thumbnails[idx]) {
+            if (headless) tempBitmaps.push(thumb)
+            else if (!state.thumbnails[idx]) {
               state.thumbnails[idx] = thumb
               thumbDecoding.delete(idx)
             }
@@ -2254,7 +2573,7 @@ async function embedAll(files: PhotoFile[]) {
               // single frame the thumbnail happened to catch.
               const tier = getVlmTier(state.settings.modelVariant)!
               const frames = await videoFrameLimit(() =>
-                extractVideoFrames(f.file, tier.framesPerVideo, VLM_FRAME_PX)
+                extractVideoFrames(f.file, draft ? DRAFT_VIDEO_FRAMES : tier.framesPerVideo, VLM_FRAME_PX)
               )
               if (frames.length > 0) {
                 missInputs.push(frames)
@@ -2278,16 +2597,13 @@ async function embedAll(files: PhotoFile[]) {
                 missInputs.push(f.file)
               }
             }
-          } else if (isRemote || isVlm) {
-            // No frame to send. Falling through to the File below would put a
-            // File where embedImages expects a data URI (remote: JSON.stringify
-            // turns it into {}) or where the worker expects decoded frames —
-            // either way taking the whole batch, and every valid item in it,
-            // down with one bad video.
-            vectors[idx] = failedVector(idx)
-            return
           } else {
-            missInputs.push(f.file)
+            // No frame to send, so this video fails here. Handing the model the File instead (as the
+            // non-VLM models once got) takes the whole batch, and every valid item in it, down with
+            // one bad video: remote JSON.stringifies it to {}, the worker wants decoded frames, and
+            // nomic's batch failed and halved down to 1 per such video, leaving its batch size at 1.
+            vectors[idx] = failedVector(idx, `no frame could be decoded from a .${ext} video`)
+            return
           }
         } else if (isRemote) {
           try {
@@ -2295,7 +2611,7 @@ async function embedAll(files: PhotoFile[]) {
           } catch {
             // Undecodable image — skip it rather than uploading the original
             // at full size, which is what this downscale exists to prevent.
-            vectors[idx] = failedVector(idx)
+            vectors[idx] = failedVector(idx, `could not decode a .${ext} image`)
             return
           }
         } else if (isSapiens2) {
@@ -2308,7 +2624,7 @@ async function embedAll(files: PhotoFile[]) {
           } catch {
             // Undecodable image. A zero vector keeps this session going but is
             // never cached (see failedInputs below), so a later build can retry.
-            vectors[idx] = failedVector(idx)
+            vectors[idx] = failedVector(idx, `could not decode a .${ext} image`)
             return
           }
         } else if (isChromeAI) {
@@ -2336,7 +2652,7 @@ async function embedAll(files: PhotoFile[]) {
             missInputs.push(resized)
           } else {
             // Cannot resize — use zero vector rather than risking OOM with full-res
-            vectors[i + bi] = failedVector(i + bi)
+            vectors[i + bi] = failedVector(i + bi, `could not decode a .${ext} image`)
             return
           }
         }
@@ -2375,7 +2691,12 @@ async function embedAll(files: PhotoFile[]) {
           extracted = await embedImages(remoteConfig, missInputs as string[])
         } else if (isVlm) {
           if (!vlmTier) throw new Error(`${state.settings.modelVariant} not loaded`)
+          const tVlm = performance.now()
           const res = await embedWithVlm(missInputs as ImageBitmap[][])
+          // One still alone in the batch is a clean per-photo timing; videos and failures are not.
+          if (missInputs.length === 1 && (missInputs[0] as ImageBitmap[]).length === 1 && !res.errors.length) {
+            appStillMs.push(performance.now() - tVlm)
+          }
           extracted = res.vectors
           embedFailReason ||= res.errors[0] ?? ''
         } else if (isSapiens2) {
@@ -2451,7 +2772,7 @@ async function embedAll(files: PhotoFile[]) {
           const idx = i + bi
           // Zero-length: this item failed alone in the worker (see embedWithVlm).
           if (extracted[m].length === 0) {
-            vectors[idx] = failedVector(idx)
+            vectors[idx] = failedVector(idx, embedFailReason || 'worker could not embed this file')
             continue
           }
           vectors[idx] = extracted[m]
@@ -2476,21 +2797,25 @@ async function embedAll(files: PhotoFile[]) {
           }
         }
         for (const bi of missIndices) {
-          vectors[i + bi] = failedVector(i + bi)
+          vectors[i + bi] = failedVector(i + bi, (err as Error).message)
         }
       }
     }
 
-    if (writeQueue.length > 0) {
-      await cachePutBatch(writeQueue)
-      writeQueue.length = 0
-    }
+    for (const b of tempBitmaps) b.close()
 
     const done = i + batch.length
+    if (writeQueue.length >= 32 || performance.now() - lastFlush > 2000 || done >= files.length) {
+      await cachePutBatch(writeQueue)
+      writeQueue.length = 0
+      lastFlush = performance.now()
+    }
+    opts.onProgress?.(done, files.length)
 
-    if (done >= 3 && !projecting && performance.now() - lastProjection >= 2500) {
+    if (!headless && done >= 3 && !projecting && performance.now() - lastProjection >= projectionEvery) {
       projecting = true
       lastProjection = performance.now()
+      const started = performance.now()
       runProjection(
         vectors.slice(0, done),
         state.settings.projectionMethod,
@@ -2507,6 +2832,7 @@ async function embedAll(files: PhotoFile[]) {
         .catch((err) => console.error('Progressive projection failed:', err))
         .finally(() => {
           projecting = false
+          projectionEvery = Math.max(2500, 4 * (performance.now() - started))
         })
     }
 
@@ -2545,21 +2871,26 @@ async function embedAll(files: PhotoFile[]) {
       console.error(`GPU device lost while embedding: ${state.settings.modelVariant}, ${done}/${files.length} files`)
       await cachePutBatch(writeQueue)
       writeQueue.length = 0
+      lastEmbedStop = 'gpu-lost'
       return vectors.slice(0, done)
     }
 
     const pressure = getMemoryPressure()
-    if (pressure !== null && pressure.freeRatio < 0.2) {
+    if (pressure !== null && pressure.freeRatio < minFreeRatio) {
       setStatus(
         `Low memory (${(pressure.freeRatio * 100).toFixed(0)}% free) — stopping at ${done} / ${files.length} files…`
       )
       // console.error reaches Bugsink (src/sentry.ts); a status line on a phone does not.
-      console.error(
+      // Headless runs stop here on purpose to recycle their frame, which is no error.
+      ;(headless ? console.info : console.error)(
         `Embedding stopped for low memory: ${state.settings.modelVariant}, ${done}/${files.length} files, ` +
           `${(pressure.freeRatio * 100).toFixed(0)}% JS heap free`
       )
       await cachePutBatch(writeQueue)
       writeQueue.length = 0
+      // Overnight frames never reach runMain's report, so their failures were never logged.
+      if (headless && embedFailed.size > 0) reportEmbedFailures(files.length)
+      lastEmbedStop = 'low-memory'
       return vectors.slice(0, done)
     }
 
@@ -2568,6 +2899,7 @@ async function embedAll(files: PhotoFile[]) {
   }
 
   refreshCacheSize()
+  if (headless && embedFailed.size > 0) reportEmbedFailures(files.length)
   return vectors
 }
 
@@ -2586,6 +2918,7 @@ async function showFolderGrid(files: PhotoFile[]): Promise<PhotoFile[]> {
   for (const [, folderFiles] of sortedFolders) folderFiles.sort((a, b) => a.lastModified - b.lastModified)
   const sorted = sortedFolders.flatMap(([, g]) => g)
   state.files = sorted
+  thumbDecoding.clear() // in-flight decodes of the old order drop their results
   state.thumbnails = initThumbnails(sorted)
   state.rawPoints = generateMetadataBasedLayout(sorted).map((p) => [p[0], p[1]])
   resizeCanvas()
@@ -2615,9 +2948,11 @@ async function processFiles(files: PhotoFile[]) {
   thumbDecoding.clear()
   thumbFailed.clear()
   embedFailed.clear()
+  undecodable.clear()
   embedFailReason = ''
   updateFailedChip()
   thumbnailLRU.clear()
+  clearFullTiles(true)
 
   // Clear points immediately so render() exits early while state.files is being replaced.
   // Without this, a render triggered during async embedding would iterate old point indices
@@ -2631,6 +2966,7 @@ async function processFiles(files: PhotoFile[]) {
   if (dom.modal.open) closeModal()
 
   state.files = files
+  showPeople([]) // its file indices belong to the previous list
 
   // VIEWER MODE: Skip all AI processing
   if (state.settings.viewerOnly) {
@@ -2667,6 +3003,7 @@ async function processFiles(files: PhotoFile[]) {
     }
 
     dom.openBtn.disabled = false
+    void runFaces()
     return
   }
 
@@ -2708,9 +3045,7 @@ async function processFiles(files: PhotoFile[]) {
       // Failures only reach the console otherwise, which a phone can't show.
       const why = embedFailReason ? `: ${embedFailReason}` : ''
       showToast(`${embedFailed.size} of ${files.length} files could not be embedded${why}`, 'warn', 12000)
-      console.error(
-        `Embedding failed for ${embedFailed.size}/${files.length} files (${state.settings.modelVariant})${why}`
-      )
+      reportEmbedFailures(files.length)
     }
     resizeCanvas()
     setStatus('Arranging layout…')
@@ -2741,12 +3076,254 @@ async function processFiles(files: PhotoFile[]) {
         'warn'
       )
     }
+    void runFaces()
   } catch (err) {
     console.error(err)
     setStatus(`Error: ${(err as Error).message}`)
   } finally {
     dom.openBtn.disabled = false
   }
+}
+
+/** Random `n` of `files` (reservoir sampling); all of them when n <= 0 or there are fewer. */
+function sampleFiles(files: PhotoFile[], n: number): PhotoFile[] {
+  if (n <= 0 || files.length <= n) return files
+  const sampled = files.slice(0, n)
+  for (let i = n; i < files.length; i++) {
+    const j = Math.floor(Math.random() * (i + 1))
+    if (j < n) sampled[j] = files[i]
+  }
+  return sampled
+}
+
+// ── Folder filter dialog ────────────────────────────────────────────────────
+const FILTER_STORAGE = 'mc_fileFilter'
+const filterModal = document.getElementById('filter-modal') as HTMLDialogElement
+const filterForm = document.getElementById('filter-form') as HTMLFormElement
+const filterCount = document.getElementById('filter-count') as HTMLDivElement
+const filterLoadBtn = document.getElementById('filter-load') as HTMLButtonElement
+
+function loadFileFilter(): FileFilter {
+  try {
+    return { ...DEFAULT_FILTER, ...JSON.parse(localStorage.getItem(FILTER_STORAGE) ?? '{}') }
+  } catch {
+    return { ...DEFAULT_FILTER }
+  }
+}
+
+async function loadEmbeddedSets(): Promise<EmbeddedSets> {
+  try {
+    return buildEmbeddedSets(await cacheKeys(), currentCachePrefix())
+  } catch (err) {
+    console.warn('Embedding cache unreadable; treating every file as not embedded:', err)
+    return { current: new Set(), anyModel: new Set() }
+  }
+}
+
+function filterField(name: string) {
+  return filterForm.elements.namedItem(name) as HTMLInputElement | HTMLSelectElement
+}
+
+function readFilterForm(): FileFilter {
+  const num = (n: string) => {
+    const v = filterField(n).value
+    return v === '' || !Number.isFinite(Number(v)) ? null : Number(v)
+  }
+  // "To today" is the default, so it means open-ended: no EXIF reads, no stale date saved for tomorrow.
+  const upTo = (n: string) => (filterField(n).value === todayISO() ? '' : filterField(n).value)
+  return {
+    images: (filterField('images') as HTMLInputElement).checked,
+    videos: (filterField('videos') as HTMLInputElement).checked,
+    modifiedFrom: filterField('modifiedFrom').value,
+    modifiedTo: upTo('modifiedTo'),
+    createdFrom: filterField('createdFrom').value,
+    createdTo: upTo('createdTo'),
+    minSizeMB: num('minSizeMB'),
+    maxSizeMB: num('maxSizeMB'),
+    minDurationSec: num('minDurationSec'),
+    maxDurationSec: num('maxDurationSec'),
+    embedded: filterField('embedded').value as FileFilter['embedded']
+  }
+}
+
+/** Today as the date input's 'YYYY-MM-DD', in local time. */
+function todayISO() {
+  const d = new Date()
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`
+}
+
+function writeFilterForm(f: FileFilter) {
+  ;(filterField('images') as HTMLInputElement).checked = f.images
+  ;(filterField('videos') as HTMLInputElement).checked = f.videos
+  for (const k of ['modifiedFrom', 'modifiedTo', 'createdFrom', 'createdTo', 'embedded'] as const)
+    filterField(k).value = f[k]
+  for (const k of ['minSizeMB', 'maxSizeMB', 'minDurationSec', 'maxDurationSec'] as const)
+    filterField(k).value = f[k] == null ? '' : String(f[k])
+  // Open-ended "to" dates show as today.
+  const today = todayISO()
+  for (const k of ['modifiedTo', 'createdTo'] as const) {
+    filterField(k).value ||= today
+    ;(filterField(k) as HTMLInputElement).max = today
+  }
+}
+
+/** Let the user narrow a scanned folder. Resolves to the matches, or null on cancel. */
+// ── Saved-embeddings bundles (export / import / next to the photos) ──────────
+const BUNDLE_SEEN = 'mc_bundleSeen' // size:lastModified of bundle files already imported from folders
+
+/** Store a bundle's entries. With `files`, entries of another device's copies are moved onto them by sha256. */
+async function importBundle(buf: ArrayBuffer, files?: PhotoFile[]): Promise<number> {
+  let bundle = decodeBundle(buf)
+  if (files) {
+    const byKey = new Map(files.map((f) => [makeCacheKey(f), f]))
+    let hashed = 0
+    ;({ bundle } = await rekeyBundle(bundle, [...byKey.keys()], (k) => {
+      if (++hashed % 50 === 0) setStatus(`Matching saved embeddings to this folder's files… ${hashed} hashed`)
+      return sha256Hex(byKey.get(k)!.file)
+    }))
+  }
+  const { entries, captions } = bundle
+  for (let i = 0; i < entries.length; i += 1000) {
+    await cachePutBatch(entries.slice(i, i + 1000) as [CacheKey, Float32Array][])
+  }
+  await captionPutBatch(captions as [CacheKey, string][])
+  refreshCacheSize()
+  return entries.length
+}
+
+/** With `onlyFiles`, just their entries, plus each file's sha256 so other devices can match them. */
+async function bundleBlob(onlyFiles?: PhotoFile[]): Promise<{ blob: Blob; count: number }> {
+  const byKey = new Map((onlyFiles ?? []).map((f) => [makeCacheKey(f), f]))
+  const { entries, captions } = await exportAll(onlyFiles && new Set(byKey.keys()))
+  const sha256: Record<string, string> = {}
+  for (const fk of new Set(entries.map(([k]) => fileKeyOf(k)))) {
+    const f = byKey.get(fk)
+    const h = f && (await sha256Hex(f.file))
+    if (h) sha256[fk] = h
+    if (Object.keys(sha256).length % 50 === 0) setStatus(`Hashing files for the embeddings file… ${Object.keys(sha256).length}`)
+  }
+  return { blob: encodeBundle({ entries, captions, sha256 }), count: entries.length }
+}
+
+/** Write the folder's own embeddings into it as BUNDLE_FILE. Needs readwrite permission on `dir`. */
+async function saveBundleToFolder(dir: DirectoryHandle, files: PhotoFile[]): Promise<number> {
+  const { blob, count } = await bundleBlob(files)
+  const handle = await dir.getFileHandle(BUNDLE_FILE, { create: true })
+  const w = await handle.createWritable()
+  await w.write(blob)
+  await w.close()
+  // Our own write is not news on the next open of this folder.
+  const f = await handle.getFile()
+  rememberBundle(f)
+  return count
+}
+
+function rememberBundle(f: File) {
+  try {
+    const seen = JSON.parse(localStorage.getItem(BUNDLE_SEEN) ?? '[]') as string[]
+    localStorage.setItem(BUNDLE_SEEN, JSON.stringify([...seen.slice(-50), `${f.size}:${f.lastModified}`]))
+  } catch (_) {
+    // storage full: the bundle is imported again next time, which is harmless
+  }
+}
+
+/** Import a BUNDLE_FILE found in an opened folder, once per version of that file. */
+async function importFolderBundle(f: File | null | undefined, files: PhotoFile[]) {
+  if (!f) return
+  try {
+    const seen = JSON.parse(localStorage.getItem(BUNDLE_SEEN) ?? '[]') as string[]
+    if (seen.includes(`${f.size}:${f.lastModified}`)) return
+    setStatus(`Importing saved embeddings from ${BUNDLE_FILE}…`)
+    const n = await importBundle(await f.arrayBuffer(), files)
+    rememberBundle(f)
+    showToast(`Imported ${n.toLocaleString()} saved embeddings from this folder.`, 'info')
+  } catch (err) {
+    showToast(`Could not import ${BUNDLE_FILE}: ${(err as Error).message}`, 'warn', 10000)
+  }
+}
+
+const bundleInFolder = (dir: DirectoryHandle) =>
+  dir.getFileHandle(BUNDLE_FILE).then((h) => h.getFile(), () => null)
+
+async function openFilterDialog(files: PhotoFile[], bundle?: File | null): Promise<PhotoFile[] | null> {
+  await importFolderBundle(bundle, files)
+  const embedded = await loadEmbeddedSets()
+  writeFilterForm(loadFileFilter())
+  const sample = state.settings.randomSampleSize
+  const ac = new AbortController()
+  let gen = 0
+  let matched: PhotoFile[] = []
+  let timer: ReturnType<typeof setTimeout> | undefined
+
+  const recount = async () => {
+    const my = ++gen
+    const f = readFilterForm()
+    try {
+      localStorage.setItem(FILTER_STORAGE, JSON.stringify(f))
+    } catch (_) {
+      // storage full: the filter still works for this load
+    }
+    filterLoadBtn.disabled = true
+    filterCount.textContent = 'Counting…'
+    const res = await applyFileFilter(
+      files,
+      f,
+      embedded,
+      (d, t) => {
+        if (my === gen && (d % 25 === 0 || d === t)) filterCount.textContent = `Reading metadata… ${d}/${t}`
+      },
+      () => my !== gen
+    )
+    if (!res || my !== gen) return
+    matched = res
+    const note = sample > 0 && res.length > sample ? ` · a random ${sample} will load (Random Sample Size in Settings)` : ''
+    filterCount.textContent = `${res.length} of ${files.length} files match${note}`
+    filterLoadBtn.disabled = res.length === 0
+  }
+  const schedule = () => {
+    clearTimeout(timer)
+    timer = setTimeout(recount, 250)
+  }
+
+  return new Promise((resolve) => {
+    const finish = (result: PhotoFile[] | null) => {
+      gen++ // stops any in-flight count
+      clearTimeout(timer)
+      ac.abort()
+      filterModal.close()
+      resolve(result)
+    }
+    const opts = { signal: ac.signal }
+    filterForm.addEventListener('input', schedule, opts)
+    filterForm.addEventListener('change', schedule, opts)
+    filterForm.addEventListener(
+      'submit',
+      (e) => {
+        e.preventDefault()
+        if (!filterLoadBtn.disabled) finish(matched)
+      },
+      opts
+    )
+    document.getElementById('filter-cancel')!.addEventListener('click', () => finish(null), opts)
+    document.getElementById('filter-reset')!.addEventListener(
+      'click',
+      () => {
+        writeFilterForm(DEFAULT_FILTER)
+        schedule()
+      },
+      opts
+    )
+    filterModal.addEventListener(
+      'cancel',
+      (e) => {
+        e.preventDefault()
+        finish(null)
+      },
+      opts
+    )
+    filterModal.showModal()
+    recount()
+  })
 }
 
 async function run(dirHandle: DirectoryHandle, basePath: string = '') {
@@ -2757,8 +3334,15 @@ async function run(dirHandle: DirectoryHandle, basePath: string = '') {
     state.currentDirHandle = dirHandle
     state.currentBasePath = basePath
     setStatus('Scanning folder…')
-    const files = await collectImages(dirHandle, state.settings.randomSampleSize, basePath)
-    await processFiles(files)
+    // Scan everything so the filters see the whole folder; sampling happens after.
+    const all = await collectImages(dirHandle, 0, basePath)
+    const files = await openFilterDialog(all, await bundleInFolder(dirHandle))
+    if (!files) {
+      setStatus('Cancelled.')
+      dom.openBtn.disabled = false
+      return
+    }
+    await processFiles(sampleFiles(files, state.settings.randomSampleSize))
 
     // Update URL to show current folder (clears any filter state)
     updateURL({ type: 'folder', path: basePath })
@@ -2802,7 +3386,13 @@ async function filterByDateTime(
   const allFiles = await collectImages(state.currentDirHandle, 0, state.currentBasePath)
 
   // Filter by datetime range
-  const filtered = allFiles.filter((f) => {
+  // The saved folder filter still applies; the date link narrows it further.
+  const saved = loadFileFilter()
+  const base =
+    (await applyFileFilter(allFiles, saved, await loadEmbeddedSets(), (d, t) =>
+      setStatus(`Reading metadata… ${d}/${t}`)
+    )) ?? allFiles
+  const filtered = base.filter((f) => {
     const d = new Date(f.lastModified)
     if (d.getFullYear() !== year) return false
     if (month !== undefined && d.getMonth() !== month) return false
@@ -2818,17 +3408,7 @@ async function filterByDateTime(
   }
 
   // Apply random sample limit if configured and filtered results exceed it
-  let finalFiles = filtered
-  const sampleLimit = state.settings.randomSampleSize
-  if (sampleLimit > 0 && filtered.length > sampleLimit) {
-    // Reservoir sampling on filtered results
-    const sampled: PhotoFile[] = filtered.slice(0, sampleLimit)
-    for (let i = sampleLimit; i < filtered.length; i++) {
-      const j = Math.floor(Math.random() * (i + 1))
-      if (j < sampleLimit) sampled[j] = filtered[i]
-    }
-    finalFiles = sampled
-  }
+  const finalFiles = sampleFiles(filtered, state.settings.randomSampleSize)
 
   // Update display name for status
   const rangeDesc =
@@ -3142,6 +3722,7 @@ dom.searchInput.addEventListener('keydown', (e) => {
 })
 
 dom.searchClearBtn.addEventListener('click', () => {
+  selectPerson(null)
   dom.searchInput.value = ''
   state.searchResults = null
   state.searchQuery = ''
@@ -3370,6 +3951,18 @@ const openFileModal = (index: number) => {
       })
   }
 
+  // AI provenance: read lazily from the file's own bytes, once per file.
+  const aiBtn = document.getElementById('modal-ai-btn') as HTMLButtonElement
+  const showAi = (ai: Provenance | null | undefined) => {
+    aiBtn.hidden = !ai
+    ;(document.getElementById('modal-ai-sep') as HTMLElement).hidden = !ai
+    if (ai) aiBtn.textContent = `✨ AI · ${ai.generator}${ai.model ? ` · ${ai.model}` : ''} ▸`
+  }
+  showAi(f.ai)
+  if (f.ai === undefined && !VIDEO_EXTS.has(f.name.split('.').pop()?.toLowerCase() ?? '')) {
+    void readFileProvenance(f).then(() => state.activeFileIndex === index && showAi(f.ai))
+  }
+
   // Cancel any in-flight lazy caption and pending debounce from a previous modal open
   captionAbortController?.abort()
   captionAbortController = null
@@ -3543,12 +4136,52 @@ function formatExifValue(key: string, val: unknown): string {
   return String(val)
 }
 
+/** Fill f.ai from the file. shortcut: reads the whole file, so files over 64 MB are skipped; read only the header regions if huge PNGs matter. */
+async function readFileProvenance(f: PhotoFile) {
+  try {
+    if (f.size > 64 << 20) return void (f.ai = null)
+    const exif = await exifr.parse(f.file, { pick: ['UserComment', 'Software', 'ImageDescription'] }).catch(() => null)
+    f.ai = await readProvenance(new Uint8Array(await f.file.arrayBuffer()), exif ?? null)
+  } catch (err) {
+    console.warn('AI provenance read failed:', (err as Error).message)
+    f.ai = null
+  }
+}
+
+document.getElementById('modal-ai-btn')!.addEventListener('click', () => {
+  const ai = state.activeFileIndex === null ? null : state.files[state.activeFileIndex]?.ai
+  if (!ai) return
+  ;(document.getElementById('exif-dialog-title') as HTMLElement).textContent = 'AI-generated'
+  exifDialogBody.innerHTML = ''
+  const dl = document.createElement('dl')
+  dl.style.cssText = 'display:grid;grid-template-columns:max-content 1fr;gap:6px 16px;margin:0;'
+  const row = (label: string, value: string | undefined) => {
+    if (!value) return
+    const dt = document.createElement('dt')
+    dt.style.cssText = 'color:var(--text-dim);white-space:nowrap;'
+    dt.textContent = label
+    const dd = document.createElement('dd')
+    dd.style.cssText = 'margin:0;color:var(--text-main);white-space:pre-wrap;word-break:break-word;'
+    dd.textContent = value
+    dl.append(dt, dd)
+  }
+  row('Generator', ai.generator)
+  row('Model', ai.model)
+  row('Prompt', ai.prompt)
+  row('Negative prompt', ai.negative)
+  row('Settings', ai.settings)
+  row('Evidence', ai.evidence.map((e) => `• ${e}`).join('\n'))
+  exifDialogBody.appendChild(dl)
+  exifDialog.showModal()
+})
+
 dom.modalExifBtn.addEventListener('click', () => {
   const idx = state.activeFileIndex
   if (idx === null) return
   const exif = state.files[idx]?.exifData
   if (!exif) return
 
+  ;(document.getElementById('exif-dialog-title') as HTMLElement).textContent = 'EXIF Data'
   exifDialogBody.innerHTML = ''
   const dl = document.createElement('dl')
   dl.style.cssText = 'display:grid;grid-template-columns:max-content 1fr;gap:4px 16px;margin:0;'
@@ -3581,6 +4214,8 @@ exifDialog.addEventListener('click', (e) => {
 
 // ── Settings ────────────────────────────────────────────────────────────────
 const saveSettings = () => {
+  // A worker frame shares localStorage but runs a model of its parent's choosing.
+  if (OVERNIGHT_CHILD) return
   const s =
     modelStandIn?.used === state.settings.modelVariant
       ? { ...state.settings, modelVariant: modelStandIn.saved }
@@ -3735,7 +4370,17 @@ function modelReason(v: ModelVariant, d: DeviceDiag, blocked: string | null, rec
   return ranks
 }
 
-function renderChecks(d: DeviceDiag) {
+/** What EmbeddingGemma 2 can run on here, with the model file each runs: the app's WebGPU path is q4, WebNN's fp16. */
+const WEBGPU_DTYPE = 'q4' // the embeddinggemma2 tier's dtype in src/vlmTiers.ts
+function accelerators(d: DeviceDiag): Candidate[] {
+  const gpu = !!d.adapter && !d.powerVR && !d.adapter.info?.isFallbackAdapter
+  return [
+    ...(gpu ? [{ device: 'webgpu' as Accelerator, dtype: WEBGPU_DTYPE }] : []),
+    ...d.webnn.map((t) => ({ device: `webnn-${t}` as Accelerator, dtype: 'fp16' }))
+  ]
+}
+
+function renderChecks(d: DeviceDiag, fastest: { device: Accelerator; ms: number } | null = null) {
   const gpu = d.adapter
     ? `${d.adapter.info.vendor || 'GPU'} ${d.adapter.info.architecture}`.trim() +
       (d.powerVR ? ': too slow for AI on WebGPU' : d.adapter.info.isFallbackAdapter ? ': software only (slow)' : ' ✓')
@@ -3743,6 +4388,7 @@ function renderChecks(d: DeviceDiag) {
   const lines = [
     `🎮 Graphics (WebGPU): ${gpu}`,
     `⚡ WebNN: ${d.webnn.length ? `${d.webnn.join(', ').toUpperCase()} ✓` : 'off (chrome://flags → "WebNN API")'}`,
+    ...(fastest ? [`⏱ Fastest in your earlier runs: ${fastest.device}, ${(fastest.ms / 1000).toFixed(1)} s per photo`] : []),
     ...(d.memoryGB ? [`🧠 Memory: ${d.memoryGB} GB`] : []),
     ...(d.chromeAI !== 'unavailable' ? [`💬 Chrome AI: ${d.chromeAI}`] : [])
   ]
@@ -3759,14 +4405,26 @@ async function runSetupWizard() {
   const d = await diagnoseDevice()
   chromeAIAvailability = d.chromeAI
   // Most native first: WebNN (NPU > GPU > CPU) whenever offered, then WebGPU, then CPU models.
-  useWebnn(d.webnn)
+  // A load the OS killed on this build would be killed again at every start; a new build tries once more.
+  const killed = localStorage.getItem(WEBNN_LOADING_KEY) === __GIT_COMMIT__
+  // Else the fastest of the accelerators here by the remembered runs (src/benchStore.ts), or, until two of them
+  // have been measured, WebNN first with its most native device first.
+  const fastest = killed ? null : fastestAccelerator(accelerators(d))
+  useWebnn(killed ? [] : webnnOrder(d.webnn, fastest?.device))
+  if (killed && d.webnn.length) {
+    showToast(
+      'The tab was killed while loading EmbeddingGemma 2 on WebNN (out of memory?), so WebNN is off for this version. It is tried again after the next update or after clearing site data.',
+      'warn',
+      15000
+    )
+  }
   const ranked = renderModelOptions({
     // "webgpu" here means EmbeddingGemma 2 has a path: WebNN, or a usable WebGPU.
     webgpu: (!!d.adapter && !d.powerVR) || USE_WEBNN,
     slowGpu: d.powerVR && !USE_WEBNN,
     chromeAI: d.chromeAI !== 'unavailable'
   })
-  renderChecks(d)
+  renderChecks(d, fastest)
   const current = document.getElementById('wizard-current')!
   if (savedSettings) {
     // A saved Chrome AI choice that cannot run falls back to the recommendation.
@@ -3858,6 +4516,8 @@ if (dom.openaiBaseUrl) {
     reloadIfModelLoaded()
   })
 
+  // The form only exists to silence Chrome's "password field is not contained in a form"; Enter must not reload.
+  dom.openaiKey.form?.addEventListener('submit', (e) => e.preventDefault())
   dom.openaiKey.addEventListener('change', () => {
     setOpenAIKey(dom.openaiKey.value.trim(), dom.openaiRemember.checked)
     // Never leave the key sitting in the input's value.
@@ -4151,6 +4811,16 @@ dom.loopToggle.addEventListener('change', () => {
   saveSettings()
 })
 
+{
+  const t = document.getElementById('find-faces-toggle') as HTMLInputElement
+  t.checked = state.settings.findFaces
+  t.addEventListener('change', () => {
+    state.settings.findFaces = t.checked
+    saveSettings()
+    if (t.checked && state.files.length) void runFaces()
+    else if (!t.checked) showPeople([])
+  })
+}
 dom.lazyCaptionToggle.addEventListener('change', () => {
   state.settings.enableLazyCaption = dom.lazyCaptionToggle.checked
   saveSettings()
@@ -4360,7 +5030,14 @@ dom.fileInput.addEventListener('change', async () => {
     }
   }
 
-  await processFiles(files)
+  const bundle = [...fileList].find((f) => f.name === BUNDLE_FILE && f.webkitRelativePath.split('/').length <= 2)
+  const filtered = await openFilterDialog(files, bundle)
+  if (!filtered) {
+    setStatus('Cancelled.')
+    dom.openBtn.disabled = false
+    return
+  }
+  await processFiles(sampleFiles(filtered, state.settings.randomSampleSize))
 })
 
 dom.demoBtn.addEventListener('click', async () => {
@@ -4439,6 +5116,7 @@ dom.resumeBtn.addEventListener('click', async () => {
     const wasViewerMode = localStorage.getItem('po_viewerMode') === 'true'
 
     state.files = matched
+    clearFullTiles(true)
     randomHistory = []
     state.rawPoints = savedPoints
     state.points = savedPoints.slice(0, matched.length)
@@ -4462,7 +5140,7 @@ dom.resumeBtn.addEventListener('click', async () => {
       const cachedVectors: (Float32Array | null)[] = []
       for (let c = 0; c < matched.length; c += RESUME_CHUNK) {
         const chunk = matched.slice(c, c + RESUME_CHUNK)
-        const { cached, migrate } = await readCachedEmbeddings(chunk, resumePrefix)
+        const { cached, migrate } = await readCachedEmbeddings(chunk, resumePrefix, videoDraftPrefix(state.settings.modelVariant))
         if (migrate.length > 0) await cachePutBatch(migrate)
         cachedVectors.push(...cached)
         setStatus(
@@ -4475,11 +5153,12 @@ dom.resumeBtn.addEventListener('click', async () => {
       // width is from a different embedding space, and mixing the two yields
       // plausible, meaningless rankings with nothing to trip on.
       state.vectors = cachedVectors.map((v, i) =>
-        v && v.length === activeEmbeddingDim ? v : failedVector(i)
+        v && v.length === activeEmbeddingDim ? v : failedVector(i, 'no cached embedding for this model')
       )
       dom.searchInput.disabled = false
     }
 
+    thumbDecoding.clear() // in-flight decodes of the old list drop their results
     state.thumbnails = initThumbnails(matched)
     state.phase = 'done'
     updateFailedChip()
@@ -4487,6 +5166,8 @@ dom.resumeBtn.addEventListener('click', async () => {
     fitCamera()
     scheduleRender()
     setProgress(100)
+    showPeople([])
+    void runFaces()
     const modeSuffix = wasViewerMode ? 'viewer mode' : 'restored'
     const finalMsg = `${matched.length} media files · ${modeSuffix}`
     setStatus(`${matched.length} media files — resumed from session`)
@@ -4514,7 +5195,501 @@ function autoLoadModel() {
   })()
 }
 
-if (!state.settings.viewerOnly) {
+// ── Overnight embedding ─────────────────────────────────────────────────────
+/** Worker-frame side: load one model, embed the posted files, report, done. */
+function runOvernightChild() {
+  type TestEmbedder = (model: ModelVariant, file: PhotoFile, draft: boolean) => Promise<Float32Array | null>
+  const fail = (message: string) => postToParent({ type: 'done', reason: 'error', message })
+  window.addEventListener('error', (e) => fail(String(e.message)))
+  window.addEventListener('unhandledrejection', (e) => fail(String((e.reason as Error)?.message ?? e.reason)))
+  window.addEventListener('message', async (e) => {
+    if (e.source !== window.parent || e.origin !== location.origin) return
+    const msg = e.data as RunMsg
+    if (msg?.type !== 'run') return
+    try {
+      useWebnn(msg.webnn ?? [])
+      state.settings.viewerOnly = false
+      state.settings.modelVariant = msg.model
+      // e2e seam: stands in for the model so the controller can be tested without a GPU or a download.
+      const test = (window as Window & { __mcTestEmbedder?: TestEmbedder }).__mcTestEmbedder
+      if (test) {
+        postToParent({ type: 'loaded' })
+        const prefix = (msg.draft && videoDraftPrefix(msg.model)) || currentCachePrefix(msg.model)
+        for (let i = 0; i < msg.files.length; i++) {
+          const v = await test(msg.model, msg.files[i], !!msg.draft)
+          if (v) await cachePutBatch([[`${prefix}${makeCacheKey(msg.files[i])}` as CacheKey, v]])
+          postToParent({ type: 'progress', done: i + 1, total: msg.files.length })
+        }
+        postToParent({ type: 'done', reason: 'ok' })
+        return
+      }
+      await loadModel()
+      // loadModelOnce swaps in a CPU model when the GPU one can't run; that would embed under the wrong model.
+      if (state.settings.modelVariant !== msg.model || state.phase === 'idle') {
+        postToParent({ type: 'done', reason: 'unsupported', message: `${msg.model} can't run on this device.` })
+        return
+      }
+      postToParent({ type: 'loaded' })
+      await embedAll(msg.files, {
+        headless: true,
+        draft: msg.draft,
+        // Recycle the frame well before the heap gets tight.
+        minFreeRatio: 0.3,
+        onProgress: (done, total) => postToParent({ type: 'progress', done, total })
+      })
+      postToParent({
+        type: 'done',
+        reason: lastEmbedStop,
+        message: embedFailed.size ? `${embedFailed.size} in the last chunk could not be embedded: ${embedFailReason}` : undefined
+      })
+    } catch (err) {
+      fail((err as Error)?.message ?? String(err))
+    }
+  })
+  postToParent({ type: 'ready' })
+}
+
+const OVERNIGHT_JOB = 'mc_overnight_job'
+const overnightBtn = document.getElementById('overnight-btn') as HTMLButtonElement
+const overnightEl = document.getElementById('overnight') as HTMLDivElement
+const $on = <T extends HTMLElement>(id: string) => document.getElementById(id) as T
+
+function savedOvernightJob(): { models: ModelVariant[]; sample?: boolean } | null {
+  try {
+    return JSON.parse(localStorage.getItem(OVERNIGHT_JOB) ?? 'null')
+  } catch {
+    return null
+  }
+}
+if (savedOvernightJob()) {
+  overnightBtn.querySelector('.btn-label')!.textContent = 'Resume overnight'
+  overnightBtn.title = 'An overnight job did not finish. Pick the same folder to embed what is left.'
+}
+
+/** Models offered for overnight runs: what this device can run, minus ones that need a person. */
+function overnightModelChoices() {
+  const remoteReady = !!normalizeBaseUrl(state.settings.openai.baseUrl) && !!state.settings.openai.model
+  return [...dom.modelSelect.querySelectorAll('option')]
+    .filter((o) => o.value !== 'chrome-ai') // its download and sessions need a click
+    .map((o) => ({
+      id: o.value as ModelVariant,
+      label: o.textContent ?? o.value,
+      // Remote is configured right in the overnight dialog, so it is listed even before it is set up.
+      disabled: o.value === 'openai' ? !remoteReady : o.disabled
+    }))
+}
+
+/**
+ * The same n files every time for the same folder, so a resumed overnight run continues the
+ * sample it started instead of drawing a new one (sampleFiles is random per call).
+ */
+function stableSample(files: PhotoFile[], n: number): PhotoFile[] {
+  if (n <= 0 || files.length <= n) return files
+  const hash = (k: string) => {
+    let h = 0x811c9dc5 // FNV-1a
+    for (let i = 0; i < k.length; i++) h = Math.imul(h ^ k.charCodeAt(i), 0x01000193)
+    return h >>> 0
+  }
+  return files
+    .map((f) => [hash(makeCacheKey(f)), f] as const)
+    .sort((a, b) => a[0] - b[0])
+    .slice(0, n)
+    .map(([, f]) => f)
+}
+
+function renderOvernight(st: OvernightStats) {
+  const pct = Math.min(100, st.pct)
+  $on('overnight-pct').textContent = `${pct.toFixed(1)}%`
+  $on('overnight-bar').style.width = `${pct}%`
+  $on('overnight-line').textContent =
+    `${st.processed.toLocaleString()} / ${st.work.toLocaleString()} files · ` +
+    `${st.rate.toFixed(2)} files/s · ETA ${st.finished ? '—' : formatDuration(st.etaSec)} · elapsed ${formatDuration(st.elapsedSec)}`
+  $on('overnight-model-rows').replaceChildren(
+    ...st.models.map((m) => {
+      const row = document.createElement('div')
+      row.className = 'on-model'
+      const done = m.cachedAtStart + m.embedded + m.failed
+      const mPct = m.total ? (100 * done) / m.total : 100
+      const state =
+        m.state === 'loading' ? `loading ${m.loadPct.toFixed(0)}%` : m.state === 'running' ? 'embedding' : m.state
+      const head = document.createElement('div')
+      head.className = 'on-model-head'
+      head.textContent = `${m.label} — ${state} · ${mPct.toFixed(1)}%`
+      const bar = document.createElement('div')
+      bar.className = 'on-bar on-bar-small'
+      bar.innerHTML = '<div></div>'
+      ;(bar.firstChild as HTMLElement).style.width = `${mPct}%`
+      const line = document.createElement('div')
+      line.className = 'on-dim'
+      const active = m.state === 'loading' || m.state === 'running'
+      line.textContent =
+        `embedded ${m.embedded.toLocaleString()} · already cached ${m.cachedAtStart.toLocaleString()} · ` +
+        `failed ${m.failed.toLocaleString()} · left ${m.remaining.toLocaleString()}` +
+        (active ? ` · ${m.rate.toFixed(2)} files/s · ETA ${formatDuration(m.etaSec)}` : '') +
+        (m.message ? ` · ${m.message}` : '')
+      row.append(head, bar, line)
+      return row
+    })
+  )
+  const mem = st.heapMB != null ? `${st.heapMB.toFixed(0)} / ${st.heapLimitMB!.toFixed(0)} MB` : 'n/a'
+  $on('overnight-stats').textContent =
+    `JS heap ${mem} · worker frames used ${st.recycles} · restarts ${st.restarts} · chunk ${st.chunkSize} files · ` +
+    `screen ${overnightWakeLock ? 'kept awake' : 'may sleep — keep this tab in front'}`
+}
+
+let overnightWakeLock: WakeLockSentinel | null = null
+let awakeWanted = 0 // overnight runs and interactive embeds that want the screen on
+async function keepAwake() {
+  if (overnightWakeLock) return
+  try {
+    const lock = (await navigator.wakeLock?.request('screen')) ?? null
+    // Granted after the last holder finished, or a concurrent request won: drop this one.
+    if (lock && (awakeWanted === 0 || overnightWakeLock)) return void lock.release().catch(() => {})
+    overnightWakeLock = lock
+    overnightWakeLock?.addEventListener('release', () => (overnightWakeLock = null))
+  } catch {
+    overnightWakeLock = null // denied or unsupported; the stats line says so
+  }
+}
+// The browser drops the lock whenever the tab is hidden.
+document.addEventListener('visibilitychange', () => {
+  if (awakeWanted > 0 && document.visibilityState === 'visible' && !overnightWakeLock) void keepAwake()
+})
+
+/**
+ * What an overnight run does for each picked model. A model with a quick video pass goes photos, then videos from
+ * DRAFT_VIDEO_FRAMES frames, and only once every model has had those, videos again from all their frames
+ * (the bonus pass). A video costs about a photo per frame, so the order puts a usable library first and the
+ * improvement last, where Stop can cut it short. Other models get one pass over everything.
+ */
+function overnightPasses(picked: ModelVariant[], labels: Map<ModelVariant, string>): OvernightModel[] {
+  const first: OvernightModel[] = []
+  const bonus: OvernightModel[] = []
+  for (const id of picked) {
+    const label = labels.get(id) ?? id
+    const prefix = currentCachePrefix(id)
+    const draftPrefix = videoDraftPrefix(id)
+    const tier = getVlmTier(id)
+    if (!draftPrefix || !tier) {
+      first.push({ id, label, prefix })
+      continue
+    }
+    first.push(
+      { id, label: `${label} · photos`, prefix, only: 'images' },
+      {
+        id,
+        label: `${label} · videos, ${DRAFT_VIDEO_FRAMES} frames`,
+        prefix: draftPrefix,
+        only: 'videos',
+        draft: true,
+        doneUnder: [prefix]
+      }
+    )
+    bonus.push({ id, label: `${label} · videos, ${tier.framesPerVideo} frames (bonus)`, prefix, only: 'videos', bonus: true })
+  }
+  return [...first, ...bonus]
+}
+
+async function startOvernightFlow() {
+  if (!window.showDirectoryPicker) {
+    showToast('Overnight embedding needs folder access, which this browser lacks. Use Chrome or Edge.', 'warn')
+    return
+  }
+  let dir: DirectoryHandle
+  try {
+    dir = await window.showDirectoryPicker({ mode: 'read' })
+  } catch (err) {
+    if ((err as Error).name !== 'AbortError') setStatus(`Error: ${(err as Error).message}`)
+    return
+  }
+  setStatus('Scanning folder…')
+  const all = await openFilterDialog(await collectImages(dir, 0, ''), await bundleInFolder(dir))
+  if (!all) {
+    setStatus('Cancelled.')
+    return
+  }
+  let files: PhotoFile[] = all
+  setStatus(`${files.length} files selected for overnight embedding.`)
+
+  const keys = await cacheKeys().catch(() => [] as string[])
+  const job = savedOvernightJob()
+  const checked = new Set<string>(job?.models ?? [state.settings.modelVariant])
+  const list = $on('overnight-models')
+  const sampleBox = $on<HTMLInputElement>('overnight-sample')
+  const saveBox = $on<HTMLInputElement>('overnight-save-bundle')
+  const sampleN = state.settings.randomSampleSize
+  $on('overnight-sample-row').hidden = !(sampleN > 0 && files.length > sampleN)
+  $on('overnight-sample-label').textContent =
+    `Only a sample of ${sampleN.toLocaleString()} of the ${files.length.toLocaleString()} files (the Random sample setting; the same files each time, so Resume continues it)`
+  sampleBox.checked = job?.sample ?? true
+  const chosen = () => (sampleBox.checked && !$on('overnight-sample-row').hidden ? stableSample(all, sampleN) : all)
+
+  // The remote endpoint form lives in Settings and only shows for the Remote model; borrow it here.
+  const remoteForm = dom.openaiSetting
+  const remoteHome = [remoteForm.parentElement!, remoteForm.nextSibling] as const
+  $on('overnight-remote').append(remoteForm)
+  remoteForm.style.display = ''
+  const remoteToggle = $on<HTMLDetailsElement>('overnight-remote')
+  remoteToggle.hidden = !overnightModelChoices().some((m) => m.id === 'openai')
+  const giveBackRemoteForm = () => {
+    remoteHome[0].insertBefore(remoteForm, remoteHome[1])
+    updateChromeAIPromptVisibility()
+  }
+
+  const render = () => {
+    for (const b of list.querySelectorAll<HTMLInputElement>('input')) b.checked ? checked.add(b.value) : checked.delete(b.value)
+    const sel = chosen()
+    list.replaceChildren(
+      ...overnightModelChoices().map((m) => {
+        const done = buildEmbeddedSets(keys, currentCachePrefix(m.id)).current
+        const todo = sel.filter((f) => !done.has(fileKey(f))).length
+        const label = document.createElement('label')
+        label.className = 'on-pick'
+        const box = document.createElement('input')
+        box.type = 'checkbox'
+        box.value = m.id
+        box.disabled = m.disabled
+        box.checked = !m.disabled && checked.has(m.id)
+        label.append(box, ` ${m.label} `)
+        const n = document.createElement('span')
+        n.className = 'on-dim'
+        n.textContent =
+          m.id === 'openai' && m.disabled
+            ? '— set the endpoint URL and model below first'
+            : todo === 0
+              ? '— all embedded'
+              : `— ${todo.toLocaleString()} of ${sel.length.toLocaleString()} to embed`
+        label.append(n)
+        return label
+      })
+    )
+  }
+  render()
+  $on('overnight-folder').textContent = `${dir.name} · ${files.length.toLocaleString()} files after filters`
+  $on('overnight-setup').hidden = false
+  $on('overnight-run').hidden = true
+  overnightEl.hidden = false
+
+  const picked = await new Promise<ModelVariant[] | null>((resolve) => {
+    const ac = new AbortController()
+    sampleBox.addEventListener('change', render, { signal: ac.signal })
+    remoteForm.addEventListener('change', render, { signal: ac.signal })
+    $on('overnight-start').addEventListener(
+      'click',
+      async () => {
+        render()
+        const ids = [...list.querySelectorAll<HTMLInputElement>('input:checked')].map((b) => b.value as ModelVariant)
+        if (ids.length === 0) return showToast('Pick at least one model.', 'warn')
+        // Write access is asked for now: at the end of the run there is no click to ask with.
+        if (saveBox.checked) {
+          const h = dir as DirectoryHandle & { requestPermission?: (d: { mode: 'readwrite' }) => Promise<PermissionState> }
+          if ((await h.requestPermission?.({ mode: 'readwrite' }).catch(() => 'denied' as const)) !== 'granted') {
+            return showToast('No write access to the folder; untick "save into this folder" to run without it.', 'warn')
+          }
+        }
+        // Ask now, while someone is here: the worker frames cannot show the consent dialog.
+        if (ids.includes('openai') && !(await showRemoteConsentModal(normalizeBaseUrl(state.settings.openai.baseUrl)))) return
+        ac.abort()
+        resolve(ids)
+      },
+      { signal: ac.signal }
+    )
+    $on('overnight-cancel').addEventListener(
+      'click',
+      () => {
+        ac.abort()
+        resolve(null)
+      },
+      { signal: ac.signal }
+    )
+  })
+  giveBackRemoteForm()
+  if (!picked) {
+    overnightEl.hidden = true
+    return
+  }
+  const sample = sampleBox.checked
+  files = chosen()
+
+  localStorage.setItem(OVERNIGHT_JOB, JSON.stringify({ models: picked, sample }))
+  $on('overnight-setup').hidden = true
+  $on('overnight-run').hidden = false
+  const stopBtn = $on<HTMLButtonElement>('overnight-stop')
+  const closeBtn = $on<HTMLButtonElement>('overnight-close')
+  stopBtn.hidden = false
+  stopBtn.disabled = false
+  closeBtn.hidden = true
+  const ac = new AbortController()
+  const onStop = () => {
+    stopBtn.disabled = true
+    stopBtn.textContent = 'Stopping…'
+    ac.abort()
+  }
+  stopBtn.addEventListener('click', onStop)
+  awakeWanted++
+  await keepAwake()
+  // Unpersisted storage can be evicted under pressure overnight, and every fresh
+  // worker frame reloads the model from the browser cache, so ask to keep it.
+  // Not awaited: some browsers prompt for it, and nobody may be there to answer.
+  void navigator.storage?.persist?.().catch(() => false)
+  const labels = new Map(overnightModelChoices().map((m) => [m.id, m.label]))
+  const test = window as Window & { __mcOvernightTest?: { chunkSize?: number; stallMs?: number; loadStallMs?: number } }
+  let final: OvernightStats | null = null
+  try {
+    final = await runOvernight({
+      files,
+      models: overnightPasses(picked, labels),
+      webnn: WEBNN_DEVICES,
+      cacheKeys,
+      cacheHasBatch: (k) => cacheHasBatch(k as CacheKey[]),
+      onUpdate: renderOvernight,
+      signal: ac.signal,
+      chunkSize: test.__mcOvernightTest?.chunkSize,
+      stallMs: test.__mcOvernightTest?.stallMs,
+      loadStallMs: test.__mcOvernightTest?.loadStallMs
+    })
+  } catch (err) {
+    showToast(`Overnight embedding stopped: ${(err as Error).message}`, 'error', 15000)
+  } finally {
+    if (--awakeWanted === 0) await overnightWakeLock?.release().catch(() => {})
+    stopBtn.removeEventListener('click', onStop)
+    stopBtn.textContent = 'Stop'
+    stopBtn.hidden = true
+    closeBtn.hidden = false
+  }
+  // Kept only while work is left, so the button offers to resume it.
+  const unfinished = !final || final.models.some((m) => m.state === 'stopped' || m.remaining > 0)
+  if (unfinished) localStorage.setItem(OVERNIGHT_JOB, JSON.stringify({ models: picked, sample }))
+  else localStorage.removeItem(OVERNIGHT_JOB)
+  if (final && saveBox.checked) {
+    // Also after Stop: whatever finished is worth carrying to another device.
+    await saveBundleToFolder(dir, files).then(
+      (n) => showToast(`Saved ${n.toLocaleString()} embeddings into ${dir.name}/${BUNDLE_FILE}.`, 'info', 8000),
+      (err) => showToast(`Saving ${BUNDLE_FILE} into the folder failed: ${(err as Error).message}`, 'warn', 12000)
+    )
+  }
+  // Stopping the bonus pass is how a run normally ends, so the layout is still worth saving then.
+  if (final && (!ac.signal.aborted || final.models.every((m) => m.bonus || m.state === 'done'))) {
+    await projectOvernightResult(files, final).catch((err) =>
+      showToast(`Saving the overnight layout failed: ${(err as Error).message}`, 'warn', 12000)
+    )
+  }
+  overnightBtn.querySelector('.btn-label')!.textContent = unfinished ? 'Resume overnight' : 'Overnight'
+  refreshCacheSize()
+}
+
+/**
+ * Projects one finished overnight model and writes the slot the Resume button
+ * reads, so the morning view opens without re-projecting. The model selected
+ * in Settings wins if it finished; otherwise the first finished one.
+ * shortcut: one saved projection (the Resume slot), not one per model; store per model in IndexedDB if switching models after an overnight run becomes common.
+ */
+async function projectOvernightResult(files: PhotoFile[], final: OvernightStats) {
+  // A model is ready once its photos and quick video pass are done; the bonus pass only improves vectors already there.
+  const done = [...new Set(final.models.map((m) => m.id))].filter((id) =>
+    final.models.every((m) => m.id !== id || m.bonus || m.state === 'done')
+  )
+  const model = done.includes(state.settings.modelVariant) ? state.settings.modelVariant : done[0]
+  if (!model) return
+  const line = $on('overnight-line')
+  const prefix = currentCachePrefix(model)
+  const kept: PhotoFile[] = []
+  const vectors: Float32Array[] = []
+  const CHUNK = 500
+  for (let c = 0; c < files.length; c += CHUNK) {
+    const chunk = files.slice(c, c + CHUNK)
+    const { cached, migrate } = await readCachedEmbeddings(chunk, prefix, videoDraftPrefix(model))
+    if (migrate.length > 0) await cachePutBatch(migrate)
+    cached.forEach((v, i) => {
+      if (v) (kept.push(chunk[i]), vectors.push(v))
+    })
+    line.textContent = `Reading ${model} embeddings… ${Math.min(c + CHUNK, files.length).toLocaleString()} / ${files.length.toLocaleString()}`
+    await yieldMain()
+  }
+  if (vectors.length < 3) {
+    line.textContent = `Too few ${model} embeddings (${vectors.length}) to lay out; open the folder to embed the rest.`
+    return
+  }
+  line.textContent = `Projecting ${vectors.length.toLocaleString()} files with ${state.settings.projectionMethod} (${model})…`
+  await yieldMain()
+  const nNeighbors = Math.max(2, Math.min(15, vectors.length - 1))
+  const raw = await runProjection(vectors, state.settings.projectionMethod, nNeighbors, { silent: true })
+  const k = Math.min(8, Math.max(2, Math.ceil(Math.sqrt(vectors.length / 2))))
+  const clusters = await kmeansAsync(raw, k, 60)
+  const points = await spreadPointsAsync(raw, state.settings.density)
+  try {
+    localStorage.setItem('po_fileKeys', JSON.stringify(kept.map((f) => `${f.name}:${f.size}:${f.lastModified}`)))
+    localStorage.setItem('po_projectedPoints', JSON.stringify(points))
+    localStorage.setItem('po_clusters', JSON.stringify(Array.from(clusters)))
+    localStorage.removeItem('po_viewerMode')
+  } catch {
+    line.textContent = 'Projection done, but browser storage is full — it could not be saved for Resume.'
+    return
+  }
+  // Resume reads vectors under the selected model's namespace.
+  if (state.settings.modelVariant !== model) {
+    state.settings.modelVariant = model
+    dom.modelSelect.value = model
+    saveSettings()
+  }
+  line.textContent = `Saved a ${model} layout of ${kept.length.toLocaleString()} files — reload and press Resume, then pick this folder.`
+}
+
+// ── Saved-embeddings controls (Settings) ────────────────────────────────────
+{
+  const out = $on('bundle-result')
+  const guard = (btn: string, fn: () => Promise<string>) =>
+    $on<HTMLButtonElement>(btn).addEventListener('click', async (e) => {
+      const b = e.currentTarget as HTMLButtonElement
+      b.disabled = true
+      out.textContent = 'Working…'
+      try {
+        out.textContent = await fn()
+      } catch (err) {
+        if ((err as Error).name !== 'AbortError') out.textContent = `❌ ${(err as Error).message}`
+        else out.textContent = ''
+      } finally {
+        b.disabled = false
+      }
+    })
+  guard('bundle-export', async () => {
+    const { blob, count } = await bundleBlob()
+    const a = document.createElement('a')
+    a.href = URL.createObjectURL(blob)
+    a.download = BUNDLE_FILE
+    a.click()
+    setTimeout(() => URL.revokeObjectURL(a.href), 60_000)
+    return `✅ Exported ${count.toLocaleString()} embeddings (${(blob.size / 1048576).toFixed(1)} MB).`
+  })
+  const fileInput = $on<HTMLInputElement>('bundle-file')
+  fileInput.addEventListener('change', async () => {
+    const f = fileInput.files?.[0]
+    fileInput.value = ''
+    if (!f) return
+    try {
+      out.textContent = `✅ Imported ${(await importBundle(await f.arrayBuffer())).toLocaleString()} embeddings.`
+    } catch (err) {
+      out.textContent = `❌ ${(err as Error).message}`
+    }
+  })
+  $on('bundle-import').addEventListener('click', () => fileInput.click())
+  guard('bundle-folder', async () => {
+    if (!window.showDirectoryPicker) throw new Error('This browser cannot write into folders. Use Export file instead.')
+    const dir = await window.showDirectoryPicker({ mode: 'readwrite' })
+    setStatus('Scanning folder…')
+    const n = await saveBundleToFolder(dir, await collectImages(dir))
+    return `✅ Saved ${n.toLocaleString()} embeddings of this folder's files into ${dir.name}/${BUNDLE_FILE}.`
+  })
+}
+
+overnightBtn.addEventListener('click', () => void startOvernightFlow())
+$on('overnight-close').addEventListener('click', () => {
+  overnightEl.hidden = true
+})
+
+if (OVERNIGHT_CHILD) {
+  runOvernightChild()
+} else if (!state.settings.viewerOnly) {
   void runSetupWizard()
 } else {
   // Viewer mode: update UI to reflect no AI needed
@@ -4971,6 +6146,9 @@ debugCopyBtn.addEventListener('click', async () => {
   },
   // Drive the real pipeline from a test page (device tests feed File objects).
   processFiles,
+  collectImages,
+  openFilterDialog,
+  openFileModal,
   searchImages,
   extractVideoFrames,
   buildDebugInfo
