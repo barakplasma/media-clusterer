@@ -13,7 +13,7 @@ const _doNotTrack: boolean = _saved ? (JSON.parse(_saved).doNotTrack ?? false) :
 const _prodHosts = ['barakplasma.github.io', 'media-clusterer.pages.dev']
 
 Sentry.init({
-  dsn: 'https://06e453f266d043e6a12759fd3b778817@barakplasma.bugsink.com/3',
+  dsn: 'https://2718c4a234b04fdcb3a5d3a10c50c4c2@rustrak.526462738.xyz/4',
   release: __APP_VERSION__,
   enabled: !_doNotTrack && _prodHosts.includes(location.hostname),
   sendDefaultPii: false,
