@@ -24,8 +24,9 @@ const mount = (id: string, view: () => unknown) => {
 }
 
 export function mountChrome() {
-  mount('status', () => status())
-  mount('welcome-status', () => status())
+  // JSX, not a bare status() call: render() runs its argument once, only a compiled expression re-runs on change.
+  mount('status', () => <>{status()}</>)
+  mount('welcome-status', () => <>{status()}</>)
   mount('progress-wrap', () => <div id="progress-bar" style={{ width: `${progress()}%` }} />)
   mount('welcome-bar-wrap', () => <div id="welcome-bar" style={{ width: `${progress()}%` }} />)
   mount('toast-root', () => (

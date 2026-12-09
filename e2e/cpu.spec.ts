@@ -36,6 +36,25 @@ test('viewer mode lays out photos without loading a model', async ({ page }) => 
 
 })
 
+test('status line, progress bars and toast follow setStatus/setProgress/showToast', async ({ page }) => {
+  await page.addInitScript(() => localStorage.setItem('mc_settings', JSON.stringify({ viewerOnly: true })))
+  await page.goto('/')
+  await page.evaluate(async () => {
+    const m = await import('/src/ui/chrome.tsx')
+    m.setStatus('status-check')
+    m.setProgress(42)
+    m.showToast('toast-check', 'warn', 400)
+  })
+  await expect(page.locator('#status')).toHaveText('status-check')
+  await expect(page.locator('#welcome-status')).toHaveText('status-check')
+  await expect(page.locator('#progress-bar')).toHaveCSS('width', /^\d/)
+  expect(await page.evaluate(() => document.getElementById('progress-bar')!.style.width)).toBe('42%')
+  expect(await page.evaluate(() => document.getElementById('welcome-bar')!.style.width)).toBe('42%')
+  await expect(page.locator('#toast')).toHaveText('toast-check')
+  await expect(page.locator('#toast')).toHaveClass(/visible/)
+  await expect(page.locator('#toast')).not.toHaveClass(/visible/)
+})
+
 test('zoomed-in tiles are resized bitmaps, closed again on zoom out', async ({ page }) => {
   await page.addInitScript(() => {
     localStorage.setItem('mc_settings', JSON.stringify({ viewerOnly: true }))
